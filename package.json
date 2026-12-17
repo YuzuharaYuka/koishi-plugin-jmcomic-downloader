@@ -1,0 +1,45 @@
+{
+  "name": "koishi-plugin-jmcomic-downloader",
+  "description": "JMComic（禁漫天堂）搜索与下载：图片菜单、PDF / ZIP / 逐张图片。",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "yarn --cwd ../.. yakumo build external/jmcomic-downloader",
+    "typecheck": "yarn --cwd ../.. tsc --noEmit -p external/jmcomic-downloader/tsconfig.json",
+    "test": "node --import tsx --test test/core.test.ts test/regression.test.ts"
+  },
+  "main": "lib/index.js",
+  "typings": "lib/index.d.ts",
+  "files": [
+    "lib"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "chatbot",
+    "koishi",
+    "plugin",
+    "jmcomic",
+    "18comic",
+    "download",
+    "menu"
+  ],
+  "peerDependencies": {
+    "koishi": "^4.18.0"
+  },
+  "dependencies": {
+    "@jsquash/png": "^3.1.1",
+    "@jsquash/webp": "^1.5.0",
+    "@napi-rs/canvas": "1.1.0",
+    "archiver": "^7.0.1",
+    "archiver-zip-encrypted": "^2.0.0",
+    "jpeg-js": "^0.4.4",
+    "pdfkit": "^0.20.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YuzuharaYuka/koishi-plugin-jmcomic-downloader.git"
+  },
+  "homepage": "https://github.com/YuzuharaYuka/koishi-plugin-jmcomic-downloader",
+  "bugs": {
+    "url": "https://github.com/YuzuharaYuka/koishi-plugin-jmcomic-downloader/issues"
+  }
+}

@@ -1,0 +1,671 @@
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+
+const { normalizeConfig, Config, DEFAULTS } = require('../src/config')
+const {
+  ORDER_ALIASES,
+  APP_DATA_SECRET,
+  APP_VERSION,
+} = require('../src/constants')
+const {
+  hashText,
+  parseAlbumInput,
+  parseIndexRange,
+  parseChapterRange,
+  formatFailedPages,
+  formatCount,
+  normalizeOrder,
+  normalizeTime,
+  apiOrder,
+  sanitizeFilename,
+  decodeEntities,
+  truncate,
+  Semaphore,
+} = require('../src/utils')
+const {
+  decryptApiText,
+  parseServerList,
+  buildAuthHeaders,
+  normalizeAlbum,
+  normalizeChapter,
+  normalizeSearchItem,
+  normalizeList,
+  JmApiClient,
+  readLimitedImage,
+} = require('../src/api')
+const image = require('../src/image')
+const archive = require('../src/archive')
+const { TaskStore, ListingStore, TaskCancelledError } = require('../src/stores')
+const { extractGalleryLink, bufferToDataURI } = require('../src/handlers')
+const { Logger } = require('koishi')
+const { logger, setLoggerLevel } = require('../src/logger')
+const helpers = require('./helpers')
+
+test('normalizeConfig fills defaults and clamps unsafe values', () => {
+  const defaults = normalizeConfig({})
+  assert.equal(defaults.defaultOutput, 'pdf')
+  assert.equal(defaults.searchMode, 'menu')
+  assert.deepEqual(defaults.menuMode, { columns: 3, maxRows: 3 })
+  assert.equal(defaults.antiGzip.enabled, true)
+  assert.equal(defaults.textMode.searchResultLimit, 9)
+  assert.equal(defaults.textMode.showTags, true)
+  assert.equal(defaults.textMode.showLink, true)
+  assert.equal(defaults.downloadConcurrency, 10)
+  assert.equal(defaults.imageCompression.quality, 85)
+  assert.equal(defaults.imageCompression.maxEdge, 2000)
+  assert.equal(defaults.maxPages, 300)
+  assert.equal(defaults.downloadCooldown, 60)
+  assert.equal(defaults.searchOrder, 'mv')
+  assert.equal(defaults.searchTime, 'a')
+  assert.equal(defaults.logLevel, 'info')
+  assert.equal(defaults.useForwardForDownload, true)
+
+  const custom = normalizeConfig({
+    defaultOutput: 'invalid',
+    searchMode: 'text',
+    menuMode: { columns: 99, maxRows: 0 },
+    textMode: { searchResultLimit: 999, showTags: false, showLink: false },
+    antiGzip: { enabled: false },
+    downloadConcurrency: 0,
+    downloadTimeout: 1,
+    downloadRetries: 100,
+    searchOrder: 'latest',
+    searchTime: 'today',
+    imageCompression: { quality: 1, maxEdge: -50 },
+    apiServers: [' a.example ', ''],
+    fileSendMethod: 'buffer',
+    downloadPath: '   ',
+  })
+  assert.equal(custom.defaultOutput, 'pdf')
+  assert.equal(custom.searchMode, 'text')
+  assert.deepEqual(custom.menuMode, { columns: 5, maxRows: 1 })
+  assert.equal(custom.textMode.searchResultLimit, 25)
+  assert.equal(custom.textMode.showTags, false)
+  assert.equal(custom.textMode.showLink, false)
+  assert.equal(custom.antiGzip.enabled, false)
+  assert.equal(custom.downloadConcurrency, 1)
+  assert.equal(normalizeConfig({ downloadConcurrency: 99 }).downloadConcurrency, 20)
+  assert.equal(normalizeConfig({ downloadCooldown: 99999 }).downloadCooldown, 3600)
+  assert.equal(custom.downloadTimeout, 10)
+  assert.equal(custom.downloadRetries, 5)
+  assert.equal(custom.searchOrder, 'mv', 'non-all time range forces view order')
+  assert.equal(custom.searchTime, 't')
+  assert.equal(custom.imageCompression.quality, 60)
+  assert.equal(custom.imageCompression.maxEdge, 0)
+  assert.deepEqual(custom.apiServers, ['a.example'])
+  assert.equal(custom.fileSendMethod, 'buffer')
+  assert.equal(custom.downloadPath, './data/temp/jmcomic-downloader')
+
+  const legacy = normalizeConfig({ searchResultLimit: 7, showTags: false, showLink: false })
+  assert.equal(legacy.textMode.searchResultLimit, 7)
+  assert.equal(legacy.textMode.showTags, false)
+  assert.equal(legacy.textMode.showLink, false)
+
+  assert.equal(normalizeConfig({ logLevel: 'warn' }).logLevel, 'warn')
+  assert.equal(normalizeConfig({ logLevel: 'invalid' }).logLevel, 'info')
+  assert.equal(normalizeConfig({ debug: true }).logLevel, 'debug', 'legacy debug flag is honored')
+  assert.equal(normalizeConfig({ logLevel: 'warn', debug: true }).logLevel, 'warn')
+  assert.equal(normalizeConfig({ logLevel: 'info', debug: true }).logLevel, 'debug', 'legacy flag survives schema defaults')
+})
+
+test('config schema groups the documented fields and matches normalized defaults', () => {
+  assert.deepEqual(normalizeConfig({}), DEFAULTS)
+
+  const groups = Config.list
+  assert.deepEqual(groups.map((group) => group.meta.description), [
+    '基础', '搜索与交互', '下载', '网络与重试', '图片处理', '发送', '存储', '高级',
+  ])
+  assert.equal(groups.at(-1).meta.collapse, true)
+
+  const fields = groups.flatMap((group) => Object.keys(group.dict))
+  assert.equal(new Set(fields).size, fields.length, 'every config key belongs to exactly one group')
+  assert.equal(fields.length, Object.keys(DEFAULTS).length)
+
+  assert.equal(groups[0].dict.defaultOutput.meta.role, 'radio')
+  assert.equal(groups[0].dict.searchMode.meta.role, 'radio')
+  assert.equal(groups[1].dict.searchOrder.meta.role, 'radio')
+  assert.equal(groups[2].dict.downloadConcurrency.meta.role, 'slider')
+  assert.equal(groups[4].dict.imageCompression.dict.quality.meta.role, 'slider')
+  assert.equal(groups[5].dict.fileSendMethod.meta.role, 'radio')
+  assert.equal(groups[7].dict.logLevel.meta.role, 'radio')
+  assert.equal(groups[7].dict.logLevel.meta.default, 'info')
+
+  const timeFields = [
+    groups[1].dict.promptTimeout,
+    groups[2].dict.downloadCooldown,
+    groups[3].dict.downloadTimeout,
+    groups[3].dict.retryDelay,
+    groups[3].dict.requestInterval,
+    groups[5].dict.imageSendDelay,
+  ]
+  for (const field of timeFields) assert.notEqual(field.meta.role, 'slider')
+})
+
+test('log levels control the emitted scope in order', () => {
+  const originalTargets = Logger.targets
+  const records = []
+  Logger.targets = [{
+    colors: 0,
+    record(record) {
+      if (record.name === 'jmcomic-downloader') records.push(record)
+    },
+  }]
+  try {
+    setLoggerLevel('error')
+    logger.debug('debug')
+    logger.info('info')
+    logger.warn('warn')
+    logger.error('error')
+    assert.deepEqual(records.map((record) => record.type), ['error'])
+
+    records.length = 0
+    setLoggerLevel('warn')
+    logger.debug('debug')
+    logger.info('info')
+    logger.warn('warn')
+    logger.error('error')
+    assert.deepEqual(records.map((record) => record.type), ['warn', 'error'])
+
+    records.length = 0
+    setLoggerLevel('silent')
+    logger.error('error')
+    assert.equal(records.length, 0)
+
+    records.length = 0
+    setLoggerLevel('info')
+    logger.debug('debug')
+    logger.info('info')
+    logger.warn('warn')
+    logger.error('error')
+    assert.deepEqual(records.map((record) => record.type), ['info', 'warn', 'error'])
+
+    records.length = 0
+    setLoggerLevel('debug')
+    logger.debug('debug')
+    logger.info('info')
+    logger.warn('warn')
+    logger.error('error')
+    assert.deepEqual(records.map((record) => record.type), ['debug', 'info', 'warn', 'error'])
+  } finally {
+    setLoggerLevel('info')
+    Logger.targets = originalTargets
+  }
+})
+
+test('input, range and formatting helpers', () => {
+  assert.deepEqual(parseAlbumInput(' 12345 '), { id: '12345', kind: 'album' })
+  assert.deepEqual(parseAlbumInput('JM12345'), { id: '12345', kind: 'album' })
+  assert.deepEqual(parseAlbumInput('https://18comic.vip/album/12345/?from=search'), { id: '12345', kind: 'album' })
+  assert.equal(parseAlbumInput('https://18comic.vip/photo/12345/').kind, 'photo')
+  assert.equal(parseAlbumInput('https://example.com/not-a-gallery/1'), null)
+  assert.equal(parseAlbumInput('not a link'), null)
+
+  assert.deepEqual(parseIndexRange('1-3,5', 10), { indexes: [1, 2, 3, 5] })
+  assert.deepEqual(parseIndexRange('', 10), {})
+  assert.match(parseIndexRange('3-1', 10).error, /无法解析/)
+  assert.match(parseIndexRange('1-20', 10).error, /超出范围/)
+  assert.deepEqual(parseChapterRange('1,3-4', 5), { indexes: [1, 3, 4] })
+  assert.match(parseChapterRange('9', 5).error, /章节超出范围/)
+  assert.match(parseChapterRange('1-5001').error, /章节范围过大/)
+  assert.match(parseChapterRange('1-999999999').error, /章节范围过大/)
+  assert.match(parseIndexRange('1-5001').error, /页码范围过大/)
+
+  assert.equal(formatFailedPages([1, 2, 3, 5, 7, 8]), '1-3, 5, 7-8')
+  assert.equal(formatFailedPages([]), '无')
+  assert.equal(normalizeOrder('pictures'), 'mp')
+  assert.equal(normalizeOrder('unknown'), null)
+  assert.equal(normalizeTime('week'), 'w')
+  assert.equal(apiOrder('tf', 'a'), 'tf')
+  assert.equal(apiOrder('tf', 'w'), 'mv_w')
+  assert.equal(ORDER_ALIASES.view, 'mv')
+  assert.equal(formatCount(12345), '1.2万')
+  assert.equal(sanitizeFilename('a/b:c*?', 'fallback'), 'a_b_c__')
+  assert.equal(decodeEntities('A &amp; B &#x4E2D;&#25991;'), 'A & B 中文')
+  assert.equal(truncate('abcdef', 4), 'abc…')
+})
+
+test('TaskStore isolates scopes/galleries and cancels only the same gallery', () => {
+  const store = new TaskStore()
+  const first = store.start('scope-a', '1', 'pdf', 'dir-1')
+  const otherGallery = store.start('scope-a', '2', 'zip', 'dir-2')
+  const otherScope = store.start('scope-b', '1', 'img', 'dir-3')
+  const replacement = store.start('scope-a', '1', 'img', 'dir-4')
+  assert.equal(first.cancelled, true)
+  assert.equal(replacement.cancelled, false)
+  assert.equal(otherGallery.cancelled, false)
+  assert.equal(otherScope.cancelled, false)
+  assert.equal(store.get('scope-a', '1'), replacement)
+
+  const cancelled = store.cancelScope('scope-a')
+  assert.equal(cancelled.length, 2)
+  assert.equal(replacement.cancelled, true)
+  assert.equal(otherGallery.cancelled, true)
+  assert.equal(otherScope.cancelled, false)
+
+  store.setFailed('scope-a', '1', [3, 1, 3, 2])
+  store.setFailed('scope-a', '2', [9])
+  store.setFailed('scope-b', '1', [4])
+  assert.deepEqual(store.takeFailed('scope-a', '1').indexes, [1, 2, 3])
+  assert.deepEqual(store.takeFailed('scope-b', '1').indexes, [4])
+  assert.equal(store.takeFailed('scope-a', '2').albumId, '2')
+  assert.equal(store.takeFailed('scope-a').albumId, '2')
+  store.setFailed('scope-a', '1', [])
+  assert.equal(store.takeFailed('scope-a', '1'), undefined)
+  store.clear()
+  assert.equal(store.tasks.size, 0)
+})
+
+test('TaskStore cooldown is scoped by session and expires', async () => {
+  const store = new TaskStore()
+  store.startCooldown('scope-a', '1', 30)
+  assert.ok(store.getCooldown('scope-a', '1') > 0)
+  assert.equal(store.getCooldown('scope-b', '1'), 0)
+  assert.equal(store.getCooldown('scope-a', '2'), 0)
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(store.getCooldown('scope-a', '1'), 0)
+  store.startCooldown('scope-a', '1', 1000)
+  store.startCooldown('scope-a', '1', 0)
+  assert.equal(store.getCooldown('scope-a', '1'), 0)
+  store.startCooldown('scope-a', '1', 1000)
+  store.clear()
+  assert.equal(store.cooldowns.size, 0)
+})
+
+test('ListingStore remembers the latest result set per session', () => {
+  const store = new ListingStore(1000)
+  store.save('scope', [{ id: '10' }, { id: '20' }], 1)
+  assert.equal(store.pick('scope', 2).id, '20')
+  assert.equal(store.pick('scope', 3), undefined)
+  assert.equal(store.get('missing'), undefined)
+  store.clear()
+  assert.equal(store.pick('scope', 1), undefined)
+})
+
+test('API crypto helpers round-trip AES payloads and server lists', () => {
+  const timestamp = 1700000000
+  const value = { hello: 'world', 列表: [1, 2, 3] }
+  const payload = helpers.encryptApiPayload(value, timestamp)
+  assert.deepEqual(decryptApiText(payload, timestamp), value)
+  assert.throws(() => decryptApiText(JSON.stringify({ code: 403, message: 'denied' }), timestamp), /denied/)
+
+  const servers = parseServerList(helpers.encryptServerList(['good.example', 'second.example']))
+  assert.deepEqual(servers, ['good.example', 'second.example'])
+
+  const headers = buildAuthHeaders(timestamp)
+  assert.equal(headers.token, hashText(`${timestamp}${APP_DATA_SECRET}`))
+  assert.equal(headers.tokenparam, `${timestamp},${APP_VERSION}`)
+})
+
+test('API payload normalizers handle JM field shapes', () => {
+  const album = normalizeAlbum({
+    id: 123,
+    name: 'Test &amp; Title',
+    author: ['Alice', 'Bob'],
+    tags: ['中文', '全彩'],
+    works: ['Series A'],
+    actors: [],
+    description: 'desc',
+    total_photos: '42',
+    total_views: '1234',
+    likes: '5',
+    comment_total: '2',
+    series: [
+      { id: '201', name: 'One', sort: '2' },
+      { id: '202', name: 'Two', sort: '1' },
+      { id: '', name: 'ignored', sort: '3' },
+    ],
+    series_id: '123',
+  })
+  assert.equal(album.name, 'Test & Title')
+  assert.deepEqual(album.authors, ['Alice', 'Bob'])
+  assert.equal(album.totalPhotos, 42)
+  assert.equal(album.views, 1234)
+  assert.equal(album.series.length, 2)
+  assert.equal(album.series[0].id, '201')
+
+  const chapter = normalizeChapter({ id: 201, name: 'One', images: ['00001.webp', '', '00002.png'], series: [] })
+  assert.deepEqual(chapter.images, ['00001.webp', '00002.png'])
+  const search = normalizeSearchItem({
+    id: 456,
+    name: 'Search &amp; item',
+    author: 'Alice',
+    category: { title: '同人' },
+    tags: ['tag-a'],
+    update_at: 100,
+  })
+  assert.equal(search.title, 'Search & item')
+  assert.deepEqual(search.authors, ['Alice'])
+  assert.equal(search.category, '同人')
+  const list = normalizeList({ content: [{ id: 1, name: 'X' }], total: '25', redirect_aid: '9' })
+  assert.equal(list.items.length, 1)
+  assert.equal(list.total, 25)
+  assert.equal(list.redirectId, '9')
+})
+
+test('JM image scramble math matches the Python reference values', () => {
+  assert.equal(image.getScrambleNum(220980, 209156, '00001.webp'), 0)
+  assert.equal(image.getScrambleNum(220980, 250000, '00001.webp'), 10)
+  assert.equal(image.getScrambleNum(220980, 300000, '00001.webp'), 16)
+  assert.equal(image.getScrambleNum(220980, 500000, '00001.webp'), 12)
+  assert.equal(image.getScrambleNum(421926, 500000, '00042.webp'), 12)
+  assert.equal(image.getScrambleNum(220980, 500000, '00042.gif'), 0)
+})
+
+test('unscrambleImage restores reversed row blocks with an overhang', () => {
+  const width = 2
+  const height = 11
+  const data = new Uint8ClampedArray(width * height * 4)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const offset = (y * width + x) * 4
+      data[offset] = y
+      data[offset + 1] = y
+      data[offset + 2] = y
+      data[offset + 3] = 255
+    }
+  }
+  const output = image.unscrambleImage({ data, width, height }, 3)
+  const rows = []
+  for (let y = 0; y < height; y++) rows.push(output.data[y * width * 4])
+  assert.deepEqual(rows, [6, 7, 8, 9, 10, 3, 4, 5, 0, 1, 2])
+  assert.equal(output.data.length, data.length)
+  assert.equal(output.data, data, 'unscramble reorders the decoded buffer in place')
+})
+
+test('readLimitedImage uses content-length to avoid a second full image copy', async () => {
+  const makeRaw = (length) => ({
+    headers: new Headers({ 'content-type': 'image/jpeg', 'content-length': String(length) }),
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2]))
+        controller.enqueue(new Uint8Array([3, 4]))
+        controller.close()
+      },
+    }),
+  })
+  const exact = await readLimitedImage(makeRaw(4), 8)
+  assert.deepEqual([...exact.buffer], [1, 2, 3, 4])
+
+  const mismatched = await readLimitedImage(makeRaw(1), 8)
+  assert.deepEqual([...mismatched.buffer], [1, 2, 3, 4])
+
+  await assert.rejects(() => readLimitedImage(makeRaw(4), 3), /超过上限/)
+})
+
+test('Semaphore caps concurrent image processing', async () => {
+  const gate = new Semaphore(2)
+  let active = 0
+  let peak = 0
+  await Promise.all(Array.from({ length: 6 }, () => gate.run(async () => {
+    active++
+    peak = Math.max(peak, active)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    active--
+  })))
+  assert.equal(peak, 2)
+  assert.equal(active, 0)
+})
+
+test('image processing decodes, resizes and encodes a page', async () => {
+  const codecs = await image.loadCodecs()
+  const source = helpers.makeImage(16, 8)
+  const webp = Buffer.from(new Uint8Array(await codecs.webpEncode(source, { quality: 85 })))
+  assert.equal(image.detectImageFormat(webp), 'webp')
+
+  const out = await image.processImage(webp, { scrambleNum: 0, outputType: 'pdf', quality: 90, maxEdge: 4 })
+  assert.equal(out.extension, 'jpg')
+  assert.equal(out.width, 4)
+  assert.equal(out.height, 2)
+  const jpeg = require('jpeg-js').decode(out.buffer, { useTArray: true })
+  assert.equal(jpeg.width, 4)
+  assert.equal(jpeg.height, 2)
+
+  const untouched = await image.processImage(webp, { scrambleNum: 0, outputType: 'zip', quality: 90, maxEdge: 4 })
+  assert.equal(untouched.extension, 'webp')
+  assert.ok(untouched.buffer.equals(webp))
+
+  const png = Buffer.from(new Uint8Array(await codecs.pngEncode(source)))
+  assert.equal(image.detectImageFormat(png), 'png')
+  const pngOutput = await image.processImage(png, { scrambleNum: 0, outputType: 'zip', quality: 85, maxEdge: 0 })
+  assert.equal(pngOutput.extension, 'png')
+  assert.equal(image.detectImageFormat(pngOutput.buffer), 'png')
+})
+
+test('GIF pages pass through the ZIP path without requiring a decoder', async () => {
+  const gif = Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64')
+  assert.equal(image.detectImageFormat(gif), 'gif')
+  const scramble = image.getScrambleNum(220980, 300000, '00001.gif')
+  assert.equal(scramble, 0)
+  const output = await image.processImage(gif, {
+    scrambleNum: scramble,
+    outputType: 'zip',
+    quality: 85,
+    maxEdge: 0,
+  })
+  assert.equal(output.extension, 'gif')
+  assert.ok(output.buffer.equals(gif), 'unscrambled GIF keeps its original bytes')
+})
+
+test('antiGzip random watermark changes image hashes without changing dimensions', async () => {
+  const codecs = await image.loadCodecs()
+  const source = helpers.makeImage(320, 480)
+  const webp = Buffer.from(new Uint8Array(await codecs.webpEncode(source, { quality: 85 })))
+  const plain = await image.processImage(webp, { scrambleNum: 0, outputType: 'img', quality: 85, maxEdge: 0 })
+  const first = await image.processImage(webp, {
+    scrambleNum: 0, outputType: 'img', quality: 85, maxEdge: 0, antiGzip: true, rng: () => 0.1,
+  })
+  const second = await image.processImage(webp, {
+    scrambleNum: 0, outputType: 'img', quality: 85, maxEdge: 0, antiGzip: true, rng: () => 0.6,
+  })
+  const repeat = await image.processImage(webp, {
+    scrambleNum: 0, outputType: 'img', quality: 85, maxEdge: 0, antiGzip: true, rng: () => 0.1,
+  })
+  assert.equal(first.width, 320)
+  assert.equal(first.height, 480)
+  assert.equal(second.width, 320)
+  assert.notEqual(plain.buffer.toString('hex'), first.buffer.toString('hex'))
+  assert.notEqual(first.buffer.toString('hex'), second.buffer.toString('hex'))
+  assert.notEqual(first.buffer.toString('hex'), repeat.buffer.toString('hex'), 'repeated sends stay byte-unique')
+})
+
+test('archive helpers write a non-empty PDF and ZIP', async () => {
+  const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'jm-archive-test-'))
+  try {
+    const page = path.join(tmp, '0001.jpg')
+    const jpeg = require('jpeg-js').encode(helpers.makeImage(8, 8), 85)
+    await fs.promises.writeFile(page, jpeg.data)
+    const pdfPath = path.join(tmp, 'out.pdf')
+    const pdf = await archive.createPdf([{ index: 1, path: page, width: 8, height: 8 }], pdfPath, {})
+    assert.equal(pdf.pages, 1)
+    const pdfBuffer = await fs.promises.readFile(pdfPath)
+    assert.equal(pdfBuffer.subarray(0, 5).toString(), '%PDF-')
+    assert.ok(pdfBuffer.length > 100)
+
+    const zipPath = path.join(tmp, 'out.zip')
+    const zip = await archive.createZip([{ index: 1, path: page, extension: 'jpg' }], zipPath, {})
+    assert.equal(zip.pages, 1)
+    const zipBuffer = await fs.promises.readFile(zipPath)
+    assert.equal(zipBuffer.subarray(0, 2).toString(), 'PK')
+    assert.ok(zipBuffer.includes(Buffer.from('001.jpg')))
+  } finally {
+    await fs.promises.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('image menus render search grids and album details as JPEG', async () => {
+  const { MenuRenderer, canvasAvailable } = require('../src/menu')
+  assert.equal(canvasAvailable(), true)
+  const renderer = new MenuRenderer(normalizeConfig({}))
+  const jpeg = require('jpeg-js')
+  const cover = Buffer.from(jpeg.encode(helpers.makeImage(60, 80), 80).data)
+  const items = Array.from({ length: 8 }, (_, index) => ({
+    id: String(1498700 + index),
+    title: `[C108] 图片菜单排版测试 ${index + 1}`,
+    authors: ['大山樹奈'],
+    category: '同人',
+    tags: [],
+  }))
+  const menu = await renderer.renderSearchMenu(items, Array(8).fill(cover), {
+    title: '搜索结果',
+    subtitle: 'C108 · 最新 · 全部时间',
+    total: 1424,
+    page: 1,
+    totalPages: 179,
+    startIndex: 0,
+    hasPrev: false,
+    hasNext: true,
+  })
+  assert.equal(menu[0], 0xff)
+  assert.equal(menu[1], 0xd8)
+  const menuDecoded = jpeg.decode(menu, { useTArray: true })
+  assert.equal(menuDecoded.width, 3000)
+  assert.ok(menuDecoded.height > 2250)
+  const menuAgain = await renderer.renderSearchMenu(items, Array(8).fill(cover), {
+    title: '搜索结果',
+    subtitle: 'C108 · 最新 · 全部时间',
+    total: 1424,
+    page: 1,
+    totalPages: 179,
+    startIndex: 0,
+    hasPrev: false,
+    hasNext: true,
+  })
+  assert.equal(menu.equals(menuAgain), false, 'repeated menu sends get a fresh watermark')
+
+  const album = {
+    id: '1498734',
+    name: '[C108] 图片菜单详情排版测试',
+    authors: ['大山樹奈', '作者二号'],
+    tags: ['全彩', '中文', '同学', '教师'],
+    works: ['作品一'],
+    actors: ['角色一'],
+    description: '简介排版测试。'.repeat(30),
+    totalPhotos: 42,
+    series: [
+      { id: '1', name: '一', sort: 1 },
+      { id: '2', name: '二', sort: 2 },
+    ],
+    views: 1234567,
+    likes: 9087,
+    commentCount: 12,
+  }
+  const detail = await renderer.renderDetailMenu(album, cover, { prompt: 'Y 下载 · N 退出' })
+  assert.equal(detail[0], 0xff)
+  const detailDecoded = jpeg.decode(detail, { useTArray: true })
+  assert.equal(detailDecoded.width, 3000)
+  assert.ok(detailDecoded.height > 1250)
+  const detailAgain = await renderer.renderDetailMenu(album, cover, { prompt: 'Y 下载 · N 退出' })
+  assert.equal(detail.equals(detailAgain), false, 'repeated detail sends get a fresh watermark')
+})
+
+test('MenuService caches covers and de-duplicates concurrent fetches', async () => {
+  const { MenuService } = require('../src/menu')
+  const jpeg = require('jpeg-js')
+  const cover = Buffer.from(jpeg.encode(helpers.makeImage(60, 80), 80).data)
+  let calls = 0
+  const service = new MenuService({
+    async fetchCover(id) {
+      calls++
+      assert.equal(id, '123')
+      return cover
+    },
+  }, normalizeConfig({}))
+  const [first, second] = await Promise.all([service.getCover('123'), service.getCover('123')])
+  assert.equal(first, cover)
+  assert.equal(second, cover)
+  assert.equal(calls, 1)
+  assert.equal(await service.getCover('123'), cover)
+  assert.equal(calls, 1)
+  service.dispose()
+})
+
+test('JmApiClient boots via encrypted domain list, falls back between servers and caches', async () => {
+  const tsFrom = (options) => Number(String(options?.headers?.tokenparam ?? options?.headers?.tokenParam ?? '').split(',')[0])
+  const calls = []
+  const searched = {
+    search_query: 'one piece',
+    total: '1',
+    content: [{
+      id: '1337',
+      name: 'Test &amp; Search',
+      author: 'Alice',
+      category: { title: '同人' },
+      tags: [],
+    }],
+  }
+  const album = {
+    id: 1337,
+    name: 'Test Album',
+    author: ['Alice'],
+    tags: ['中文'],
+    works: [],
+    actors: [],
+    description: 'desc',
+    total_photos: 2,
+    total_views: '10',
+    likes: '3',
+    comment_total: '0',
+    series: [],
+    series_id: '1337',
+  }
+  const chapter = { id: 1337, name: 'Test Album', images: ['00001.webp', '00002.webp'], series: [], series_id: '1337' }
+
+  async function fakeHttp(url, options = {}) {
+    const parsed = new URL(url)
+    calls.push(`${parsed.hostname}${parsed.pathname}`)
+    if (parsed.pathname.endsWith('.txt')) {
+      return { data: helpers.encryptServerList(['bad.test', 'good.test']), url }
+    }
+    if (parsed.hostname === 'bad.test') throw new Error('this line is blocked')
+    if (parsed.hostname !== 'good.test') throw new Error(`unexpected host ${parsed.hostname}`)
+    if (parsed.pathname === '/chapter_view_template') {
+      return { data: '<html><script>var scramble_id = 220980;</script></html>', url }
+    }
+    const ts = tsFrom(options)
+    if (!ts) throw new Error('missing tokenparam')
+    let body
+    if (parsed.pathname === '/setting') body = { img_host: 'https://img.example' }
+    else if (parsed.pathname === '/search') body = searched
+    else if (parsed.pathname === '/album') body = album
+    else if (parsed.pathname === '/chapter') body = chapter
+    else throw new Error(`unexpected API path ${parsed.pathname}`)
+    return { data: helpers.encryptApiPayload(body, ts), url }
+  }
+
+  const config = normalizeConfig({ requestInterval: 0, cacheMaxAge: 10 })
+  const api = new JmApiClient({ http: fakeHttp }, config)
+  const result = await api.search('one piece', { order: 'mv', time: 'a' })
+  assert.equal(result.total, 1)
+  assert.equal(result.items[0].title, 'Test & Search')
+  assert.equal(api.servers[0], 'good.test', 'successful line moves to the front')
+
+  const albumResult = await api.getAlbum('1337')
+  assert.equal(albumResult.totalPhotos, 2)
+  assert.equal(albumResult.authors[0], 'Alice')
+  const chapterResult = await api.getChapter('1337')
+  assert.deepEqual(chapterResult.images, ['00001.webp', '00002.webp'])
+  assert.equal(await api.getScrambleId('1337', '1337'), 220980)
+  assert.equal(await api.getScrambleId('1337', '1337'), 220980)
+  assert.equal(calls.filter((item) => item.includes('/chapter_view_template')).length, 1, 'scramble result is cached')
+  assert.ok((await api.getImageHosts()).includes('https://img.example'))
+
+  const albumCalls = () => calls.filter((item) => item.includes('/album')).length
+  const before = albumCalls()
+  await api.getAlbum('1337')
+  assert.equal(albumCalls(), before, 'album response is cached')
+  api.dispose()
+})
+
+test('gallery link extractor only accepts JMComic links', () => {
+  assert.equal(
+    extractGalleryLink('看看这个 https://18comic.vip/album/12345/?from=share，不错'),
+    'https://18comic.vip/album/12345/?from=share',
+  )
+  assert.equal(extractGalleryLink('https://example.com/album/12345/'), null)
+  assert.equal(extractGalleryLink('https://jmcomic.me/photo/88'), 'https://jmcomic.me/photo/88')
+  assert.equal(extractGalleryLink('没有链接'), null)
+  assert.equal(bufferToDataURI(Buffer.from('abc'), 'image/jpeg'), 'data:image/jpeg;base64,YWJj')
+})

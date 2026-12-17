@@ -1,0 +1,10 @@
+lib
+dist
+data
+node_modules
+*.log
+*.tsbuildinfo
+bench/out
+bench/*.cjs
+.eslintcache
+.DS_Store
