@@ -56,6 +56,7 @@ const DEFAULTS: JmConfig = {
   downloadPath: DEFAULT_DOWNLOAD_PATH,
   fileSendMethod: DEFAULT_FILE_SEND_METHOD,
   prependIdToFile: DEFAULT_PREPEND_ID,
+  outputPassword: true,
   cacheMaxAge: DEFAULT_CACHE_MINUTES,
   apiServers: [],
   imageHost: '',
@@ -209,6 +210,9 @@ const Config = Schema.intersect([
     prependIdToFile: Schema.boolean()
       .description('PDF / ZIP 文件名前加 JM 编号')
       .default(DEFAULTS.prependIdToFile),
+    outputPassword: Schema.boolean()
+      .description('任务完成后在消息中输出 PDF / ZIP 的密码')
+      .default(DEFAULTS.outputPassword),
     imageSendDelay: Schema.number()
       .min(0).max(10).step(1)
       .description('逐张图片发送间隔（秒）')
@@ -299,6 +303,7 @@ function normalizeConfig(rawConfig: any = {}): JmConfig {
       : DEFAULTS.downloadPath,
     fileSendMethod: input.fileSendMethod === 'buffer' ? 'buffer' : DEFAULTS.fileSendMethod,
     prependIdToFile: input.prependIdToFile !== false,
+    outputPassword: input.outputPassword !== false,
     cacheMaxAge: clamp(toInt(input.cacheMaxAge, DEFAULTS.cacheMaxAge), 0, 1440),
     apiServers: Array.isArray(input.apiServers)
       ? input.apiServers.map((item) => String(item || '').trim()).filter(Boolean)

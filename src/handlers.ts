@@ -474,7 +474,7 @@ async function deliverOutcome(session, plugin, task, outcome) {
   }
 
   const lines = [`【下载完成】${label} · ${outcome.successCount}/${outcome.total} 页 · ${formatBytes(outcome.size)}`]
-  if (password) lines.push('已加密（密码为本次 -k 或默认密码）')
+  if (password) lines.push(config.outputPassword ? `密码：${password}` : '已加密')
   lines.push(...warning)
 
   const mime = outcome.type === 'pdf' ? 'application/pdf' : 'application/zip'

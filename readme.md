@@ -48,7 +48,7 @@ jm.info 1254979
 - 支持数字编号、`JM123`、`/album/123`、`/photo/123`、`/chapter/123` 链接；章节链接会定位到所属作品。
 - 多章作品默认全部下载；`-r` 按最终选中的章节合并计数，`--chapters` 可限制章节，`jm.retry` 会沿用该选择。单次默认最多 300 页，页码范围上限 5000。
 - PDF / 逐张图片转为 JPEG；ZIP 保留源格式，未混淆页面原样保存。GIF 仅支持 ZIP 原样保存。菜单、详情和逐张图片默认加水印，可用 `antiGzip.enabled` 关闭。
-- `-t` 非 `all` 时只支持按观看量排序，指定其他 `-s` 会提示冲突。密码默认取 `defaultPassword`，`-k` 可临时覆盖，`--no-password` 可关闭。
+- `-t` 非 `all` 时只支持按观看量排序，指定其他 `-s` 会提示冲突。密码默认取 `defaultPassword`，`-k` 可临时覆盖，`--no-password` 可关闭；完成后默认显示密码，可用 `outputPassword` 关闭。
 - 开启 `enableLinkRecognition` 会自动下载消息中的链接，不再确认。同一作品正在下载时，重复请求不会重启任务；成功下载后 60 秒内也不会再次下载（`downloadCooldown`）。`jm.retry` 只补失败页并按图片发送，不受冷却限制。
 
 ## 配置
@@ -104,6 +104,7 @@ jm.info 1254979
 | :--- | :--- | :--- |
 | `fileSendMethod` | `file` | PDF / ZIP 发送方式：`file` / `buffer` |
 | `prependIdToFile` | `true` | 文件名前加 JM 编号 |
+| `outputPassword` | `true` | 任务完成后在消息中显示 PDF / ZIP 密码 |
 | `imageSendDelay` | `1` | 逐张发送间隔（秒） |
 | `useForwardForDownload` | `true` | QQ / OneBot 使用合并转发 |
 

@@ -841,7 +841,7 @@ test('link recognition does not re-run a JM command written with a custom prefix
   assert.deepEqual(executed, [`jm.download ${url}`])
 })
 
-test('file delivery ignores message-id results and never echoes the configured password', async () => {
+test('file delivery ignores message-id results and controls password output by config', async () => {
   const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'jm-delivery-test-'))
   try {
     const file = path.join(tmp, 'book.pdf')
@@ -860,7 +860,7 @@ test('file delivery ignores message-id results and never echoes the configured p
       cancelled: false,
       throwIfCancelled() {},
     }
-    const kept = await deliverOutcome(session, { config }, task, {
+    const outcome = {
       type: 'pdf',
       filename: 'book.pdf',
       failedIndexes: [],
@@ -869,10 +869,20 @@ test('file delivery ignores message-id results and never echoes the configured p
       elapsedMs: 1,
       path: file,
       size: 13,
-    })
+    }
+    const kept = await deliverOutcome(session, { config }, task, outcome)
     assert.equal(kept, false)
     assert.equal(sent.filter((item) => item?.type === 'file').length, 1)
     assert.equal(sent.some((item) => String(item).includes('送达确认')), false)
+    assert.ok(sent.some((item) => String(item).includes('密码：top-secret')))
+
+    sent.length = 0
+    const quiet = normalizeConfig({
+      fileSendMethod: 'file',
+      defaultPassword: 'top-secret',
+      outputPassword: false,
+    })
+    assert.equal(await deliverOutcome(session, { config: quiet }, task, outcome), false)
     assert.equal(sent.some((item) => String(item).includes('top-secret')), false)
     assert.ok(sent.some((item) => String(item).includes('已加密')))
   } finally {

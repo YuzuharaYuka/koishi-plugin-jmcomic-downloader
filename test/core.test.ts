@@ -62,6 +62,7 @@ test('normalizeConfig fills defaults and clamps unsafe values', () => {
   assert.equal(defaults.searchTime, 'a')
   assert.equal(defaults.logLevel, 'info')
   assert.equal(defaults.useForwardForDownload, true)
+  assert.equal(defaults.outputPassword, true)
 
   const custom = normalizeConfig({
     defaultOutput: 'invalid',
@@ -109,6 +110,7 @@ test('normalizeConfig fills defaults and clamps unsafe values', () => {
   assert.equal(normalizeConfig({ debug: true }).logLevel, 'debug', 'legacy debug flag is honored')
   assert.equal(normalizeConfig({ logLevel: 'warn', debug: true }).logLevel, 'warn')
   assert.equal(normalizeConfig({ logLevel: 'info', debug: true }).logLevel, 'debug', 'legacy flag survives schema defaults')
+  assert.equal(normalizeConfig({ outputPassword: false }).outputPassword, false)
 })
 
 test('config schema groups the documented fields and matches normalized defaults', () => {

@@ -48,6 +48,7 @@ export interface Config {
   downloadPath: string
   fileSendMethod: 'file' | 'buffer'
   prependIdToFile: boolean
+  outputPassword: boolean
   cacheMaxAge: number
   apiServers: string[]
   imageHost: string
