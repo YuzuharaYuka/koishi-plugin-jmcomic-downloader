@@ -377,6 +377,25 @@ test('unscrambleImage restores reversed row blocks with an overhang', () => {
   assert.equal(output.data, data, 'unscramble reorders the decoded buffer in place')
 })
 
+test('unscramble blocks map every source row exactly once', () => {
+  for (const [height, parts] of [[11, 3], [12, 3], [13, 10], [7, 2], [3, 5]]) {
+    const blocks = image.getUnscrambleBlocks(height, parts)
+    const rows = Array(height).fill(-1)
+    for (const block of blocks) {
+      for (let row = 0; row < block.rows; row++) {
+        const dest = block.destY + row
+        assert.equal(rows[dest], -1, `row ${dest} must not be written twice`)
+        rows[dest] = block.sourceY + row
+      }
+    }
+    assert.deepEqual([...rows].sort((a, b) => a - b), Array.from({ length: height }, (_, i) => i))
+    const data = new Uint8ClampedArray(height * 4)
+    for (let y = 0; y < height; y++) data[y * 4] = y
+    const output = image.unscrambleImage({ data, width: 1, height }, parts)
+    assert.deepEqual(Array.from({ length: height }, (_, y) => output.data[y * 4]), rows)
+  }
+})
+
 test('readLimitedImage uses content-length to avoid a second full image copy', async () => {
   const makeRaw = (length) => ({
     headers: new Headers({ 'content-type': 'image/jpeg', 'content-length': String(length) }),
@@ -411,6 +430,15 @@ test('Semaphore caps concurrent image processing', async () => {
   assert.equal(active, 0)
 })
 
+test('processing concurrency follows CPU count and is capped at four', () => {
+  const { processingConcurrency } = require('../src/download')
+  assert.equal(processingConcurrency(10, 6), 4)
+  assert.equal(processingConcurrency(10, 2), 2)
+  assert.equal(processingConcurrency(3, 6), 3)
+  assert.equal(processingConcurrency(1, 6), 1)
+  assert.equal(processingConcurrency(10, 1), 1)
+})
+
 test('image processing decodes, resizes and encodes a page', async () => {
   const codecs = await image.loadCodecs()
   const source = helpers.makeImage(16, 8)
@@ -425,6 +453,14 @@ test('image processing decodes, resizes and encodes a page', async () => {
   assert.equal(jpeg.width, 4)
   assert.equal(jpeg.height, 2)
 
+  const fallback = await image.processImageWithJs(webp, { scrambleNum: 0, outputType: 'pdf', quality: 90, maxEdge: 4 })
+  assert.equal(fallback.extension, 'jpg')
+  assert.equal(fallback.width, 4)
+  assert.equal(fallback.height, 2)
+  const fallbackJpeg = require('jpeg-js').decode(fallback.buffer, { useTArray: true })
+  assert.equal(fallbackJpeg.width, 4)
+  assert.equal(fallbackJpeg.height, 2)
+
   const untouched = await image.processImage(webp, { scrambleNum: 0, outputType: 'zip', quality: 90, maxEdge: 4 })
   assert.equal(untouched.extension, 'webp')
   assert.ok(untouched.buffer.equals(webp))
@@ -434,6 +470,41 @@ test('image processing decodes, resizes and encodes a page', async () => {
   const pngOutput = await image.processImage(png, { scrambleNum: 0, outputType: 'zip', quality: 85, maxEdge: 0 })
   assert.equal(pngOutput.extension, 'png')
   assert.equal(image.detectImageFormat(pngOutput.buffer), 'png')
+})
+
+test('native Canvas and JS fallback both restore scrambled PNG rows', async () => {
+  const canvas = require('@napi-rs/canvas')
+  const width = 7
+  const height = 11
+  const parts = 3
+  const source = canvas.createCanvas(width, height)
+  const sourceContext = source.getContext('2d')
+  for (let y = 0; y < height; y++) {
+    sourceContext.fillStyle = `rgb(${y * 20}, ${100 + y}, ${200 - y})`
+    sourceContext.fillRect(0, y, width, 1)
+  }
+  const png = Buffer.from(await source.encode('png'))
+  const options = { scrambleNum: parts, outputType: 'zip', quality: 90, maxEdge: 0 }
+  const outputs = [
+    await image.processImageWithCanvas(canvas, png, options),
+    await image.processImageWithJs(png, options),
+  ]
+  const expectedRows = [6, 7, 8, 9, 10, 3, 4, 5, 0, 1, 2]
+  for (const output of outputs) {
+    assert.equal(output.extension, 'png')
+    assert.equal(output.width, width)
+    assert.equal(output.height, height)
+    const restored = await canvas.loadImage(output.buffer)
+    const surface = canvas.createCanvas(width, height)
+    const context = surface.getContext('2d')
+    context.drawImage(restored, 0, 0)
+    const pixels = context.getImageData(0, 0, width, height).data
+    for (let y = 0; y < height; y++) {
+      assert.equal(pixels[y * width * 4], expectedRows[y] * 20)
+      assert.equal(pixels[y * width * 4 + 1], 100 + expectedRows[y])
+      assert.equal(pixels[y * width * 4 + 3], 255)
+    }
+  }
 })
 
 test('GIF pages pass through the ZIP path without requiring a decoder', async () => {

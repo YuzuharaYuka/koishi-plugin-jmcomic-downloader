@@ -92,6 +92,8 @@ jm.info 1254979
 
 ### 图片处理
 
+`@napi-rs/canvas` 可用时，下载页会在原生 Canvas 中完成解码、去乱序、缩放和编码，并按 CPU 核数与 `downloadConcurrency` 自动重叠处理（最多 4 张）。原生绑定不可用或某张图片原生解码失败时，会自动回退到纯 JS 流程。
+
 | 配置 | 默认 | 说明 |
 | :--- | :--- | :--- |
 | `imageCompression.quality` | `85` | JPEG 质量 |

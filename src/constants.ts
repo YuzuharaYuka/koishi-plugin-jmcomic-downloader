@@ -1,5 +1,5 @@
 const PLUGIN_NAME = 'jmcomic-downloader'
-const PLUGIN_VERSION = '1.0.1'
+const PLUGIN_VERSION = '1.0.2'
 const USER_AGENT = 'Mozilla/5.0 (Linux; Android 9; V1938CT Build/PQ3A.190705.11211812; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/91.0.4472.114 Safari/537.36'
 const WEB_HOST = '18comic.vip'
 

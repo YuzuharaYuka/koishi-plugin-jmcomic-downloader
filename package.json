@@ -1,7 +1,7 @@
 {
   "name": "koishi-plugin-jmcomic-downloader",
   "description": "JMComic（禁漫天堂）搜索与下载：图片菜单、PDF / ZIP / 逐张图片。",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "scripts": {
     "build": "yarn --cwd ../.. yakumo build external/jmcomic-downloader",
     "typecheck": "yarn --cwd ../.. tsc --noEmit -p external/jmcomic-downloader/tsconfig.json",

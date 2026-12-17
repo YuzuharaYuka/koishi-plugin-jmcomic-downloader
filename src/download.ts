@@ -1,5 +1,6 @@
 import * as fs from 'fs'
 import * as path from 'path'
+import * as os from 'os'
 import { MESSAGES } from './constants'
 import {
   ensureDir,
@@ -24,6 +25,16 @@ import type { JmApiClient } from './api'
 import type { Album, Config, DownloadOutcome, DownloadPlan, PageEntry, SeriesItem } from './types'
 import type { DownloadTask } from './stores'
 const STALE_WORK_DIR_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Native decode/encode tasks overlap well up to four images; beyond that the
+ * shared libuv pool and per-image RGBA surfaces give diminishing returns.
+ * Respect both the configured download concurrency and the available CPUs.
+ */
+function processingConcurrency(downloadConcurrency, cpuCount = os.availableParallelism?.() || os.cpus().length || 1) {
+  const cpuLimit = Number.isFinite(cpuCount) && cpuCount > 0 ? Math.floor(cpuCount) : 1
+  return Math.max(1, Math.min(4, Math.floor(Number(downloadConcurrency) || 1), cpuLimit))
+}
 
 function uniqueSortedChapters(album: Album): SeriesItem[] {
   const source = Array.isArray(album.series) && album.series.length
@@ -62,8 +73,8 @@ class DownloadManager {
     this.api = api
     this.baseDir = ctx.baseDir || ctx.app?.baseDir || process.cwd()
     this.root = path.resolve(this.baseDir, config.downloadPath)
-    // 网络请求可以按 downloadConcurrency 并行；解码/转码同时只做少量任务，避免多个 RGBA 缓冲区叠加。
-    this.processingGate = new Semaphore(Math.min(2, Math.max(1, config.downloadConcurrency)))
+    // 网络请求按 downloadConcurrency 并行；原生解码/编码最多 4 张重叠，兼顾吞吐与内存。
+    this.processingGate = new Semaphore(processingConcurrency(config.downloadConcurrency))
   }
 
   async initialize(): Promise<void> {
@@ -389,4 +400,4 @@ class DownloadManager {
   }
 }
 
-export { DownloadManager, uniqueSortedChapters }
+export { DownloadManager, uniqueSortedChapters, processingConcurrency }
