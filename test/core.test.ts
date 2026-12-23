@@ -742,3 +742,286 @@ test('gallery link extractor only accepts JMComic links', () => {
   assert.equal(extractGalleryLink('没有链接'), null)
   assert.equal(bufferToDataURI(Buffer.from('abc'), 'image/jpeg'), 'data:image/jpeg;base64,YWJj')
 })
+
+test('getScrambleId caches per chapter without sharing across an album', async () => {
+  const values = { c1: 111, c2: 222 }
+  const templateCalls = []
+  const http = async (url) => {
+    const parsed = new URL(url)
+    if (parsed.pathname.endsWith('.txt')) {
+      return { data: helpers.encryptServerList(['s.test']), url }
+    }
+    if (parsed.pathname === '/chapter_view_template') {
+      const id = parsed.searchParams.get('id')
+      templateCalls.push(id)
+      return { data: '<html><script>var scramble_id = ' + values[id] + ';</script></html>', url }
+    }
+    throw new Error('unexpected request ' + url)
+  }
+  const api = new JmApiClient({ http }, normalizeConfig({ requestInterval: 0 }))
+  assert.equal(await api.getScrambleId('c1', '777'), 111)
+  assert.equal(await api.getScrambleId('c2', '777'), 222)
+  assert.equal(await api.getScrambleId('c1', '888'), 111)
+  assert.equal(await api.getScrambleId('c2', '777'), 222)
+  assert.deepEqual(templateCalls, ['c1', 'c2'], 'each chapter requests its own scramble_id once')
+  assert.equal(api.scrambleCache.has('alb:777'), false, 'no album-wide shortcut cache')
+  api.dispose()
+})
+
+test('normalizeAlbum rejects unsafe album ids and series ids', async () => {
+  assert.equal(normalizeAlbum({ id: '../123', name: 'x' }).id, '')
+  assert.equal(normalizeAlbum({ id: '12/34', name: 'x' }).id, '')
+  assert.equal(normalizeAlbum({ id: 'abc', name: 'x' }).id, '')
+  assert.equal(normalizeAlbum(null).id, '')
+  const safe = normalizeAlbum({
+    id: 123,
+    name: 'ok',
+    series_id: '../9',
+    series: [{ id: '../evil', sort: 1 }, { id: 'c1', name: 'One', sort: 2 }],
+  })
+  assert.equal(safe.id, '123')
+  assert.equal(safe.seriesId, '')
+  assert.deepEqual(safe.series.map((item) => item.id), ['c1'])
+  let requested = 0
+  const api = new JmApiClient({ http: async () => { requested++; throw new Error('should not request') } }, normalizeConfig({ requestInterval: 0 }))
+  await assert.rejects(() => api.getAlbum('../1'), /编号无效/)
+  assert.equal(requested, 0)
+  api.dispose()
+})
+
+test('Semaphore aborts queued waiters without running them and keeps release counts', async () => {
+  const gate = new Semaphore(1)
+  await gate.acquire()
+  let ran = 0
+  const controller = new AbortController()
+  const pending = gate.run(() => { ran++; return 'never' }, controller.signal)
+  controller.abort()
+  await assert.rejects(pending, (error) => error?.name === 'AbortError')
+  assert.equal(gate.waiters.length, 0)
+  assert.equal(gate.active, 1)
+  assert.equal(ran, 0)
+  gate.release()
+  assert.equal(gate.active, 0)
+  assert.equal(ran, 0)
+
+  const already = new AbortController()
+  already.abort()
+  await assert.rejects(() => gate.run(() => { ran++ }, already.signal))
+  assert.equal(gate.active, 0)
+  assert.equal(ran, 0)
+
+  const second = new Semaphore(1)
+  await second.acquire()
+  let order = []
+  const firstController = new AbortController()
+  const firstWaiter = second.run(() => { order.push('first'); return 1 }, firstController.signal)
+  const secondWaiter = second.run(() => { order.push('second'); return 2 })
+  firstController.abort()
+  await assert.rejects(firstWaiter)
+  second.release()
+  assert.equal(await secondWaiter, 2)
+  assert.deepEqual(order, ['second'])
+  assert.equal(second.active, 0)
+  assert.equal(second.waiters.length, 0)
+  assert.equal(await gate.run(() => 42), 42)
+  assert.equal(gate.active, 0)
+})
+
+test('readLimitedImage does not preallocate large untrusted content-length and still enforces limits', async () => {
+  const { shouldPreallocateImage, IMAGE_PREALLOCATE_LIMIT } = require('../src/api')
+  assert.ok(IMAGE_PREALLOCATE_LIMIT <= 4 * 1024 * 1024)
+  assert.equal(shouldPreallocateImage(4, 8), true)
+  assert.equal(shouldPreallocateImage(128 * 1024 * 1024, 128 * 1024 * 1024), false)
+
+  const makeRaw = (length) => ({
+    headers: new Headers({ 'content-type': 'image/jpeg', 'content-length': String(length) }),
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2]))
+        controller.enqueue(new Uint8Array([3, 4]))
+        controller.close()
+      },
+    }),
+  })
+  const big = await readLimitedImage(makeRaw(128 * 1024 * 1024), 256 * 1024 * 1024)
+  assert.deepEqual([...big.buffer], [1, 2, 3, 4])
+  assert.ok(Buffer.isBuffer(big.buffer))
+
+  const chunked = {
+    headers: new Headers({ 'content-type': 'image/jpeg' }),
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3]))
+        controller.enqueue(new Uint8Array([4, 5, 6]))
+        controller.close()
+      },
+    }),
+  }
+  await assert.rejects(() => readLimitedImage(chunked, 4), /超过上限/)
+  await assert.rejects(() => readLimitedImage(makeRaw(100), 10), /超过上限/)
+
+  const empty = {
+    headers: new Headers({ 'content-type': 'image/jpeg' }),
+    body: new ReadableStream({ start(controller) { controller.close() } }),
+  }
+  await assert.rejects(() => readLimitedImage(empty, 10), /为空/)
+})
+
+test('archive helpers reject fast on abort, clean partial files and avoid unhandled rejections', async () => {
+  const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'jm-archive-abort-'))
+  let unhandled = 0
+  const onUnhandled = () => { unhandled++ }
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const page = path.join(tmp, '0001.jpg')
+    const jpeg = require('jpeg-js').encode(helpers.makeImage(8, 8), 85)
+    await fs.promises.writeFile(page, jpeg.data)
+
+    const prePdf = new AbortController()
+    prePdf.abort(new Error('cancelled-pdf'))
+    const pdfPath = path.join(tmp, 'pre.pdf')
+    const started = Date.now()
+    await assert.rejects(() => archive.createPdf([{ index: 1, path: page, width: 8, height: 8 }], pdfPath, { signal: prePdf.signal }), /cancelled-pdf/)
+    assert.ok(Date.now() - started < 1000)
+    assert.equal(fs.existsSync(pdfPath), false)
+
+    const preZip = new AbortController()
+    preZip.abort(new Error('cancelled-zip'))
+    const zipPath = path.join(tmp, 'pre.zip')
+    await assert.rejects(() => archive.createZip([{ index: 1, path: page, extension: 'jpg' }], zipPath, { signal: preZip.signal }), /cancelled-zip/)
+    assert.equal(fs.existsSync(zipPath), false)
+
+    const midPdf = new AbortController()
+    const midPdfPath = path.join(tmp, 'mid.pdf')
+    await assert.rejects(() => archive.createPdf(
+      [{ index: 1, path: page, width: 8, height: 8 }, { index: 2, path: page, width: 8, height: 8 }],
+      midPdfPath,
+      { signal: midPdf.signal, onProgress() { midPdf.abort(new Error('mid-pdf')) } },
+    ), /mid-pdf/)
+    assert.equal(fs.existsSync(midPdfPath), false)
+
+    const midZip = new AbortController()
+    const midZipPath = path.join(tmp, 'mid.zip')
+    await assert.rejects(() => archive.createZip(
+      [{ index: 1, path: page, extension: 'jpg' }],
+      midZipPath,
+      { signal: midZip.signal, onProgress() { midZip.abort(new Error('mid-zip')) } },
+    ), /mid-zip/)
+    assert.equal(fs.existsSync(midZipPath), false)
+
+    const badPdf = path.join(tmp, 'bad.pdf')
+    await assert.rejects(() => archive.createPdf(
+      [{ index: 1, path: path.join(tmp, 'missing.jpg'), width: 8, height: 8 }],
+      badPdf,
+      {},
+    ), /PDF 生成失败/)
+    assert.equal(fs.existsSync(badPdf), false)
+
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    assert.equal(unhandled, 0)
+  } finally {
+    process.removeListener('unhandledRejection', onUnhandled)
+    await fs.promises.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('requestApi validates before caching, retries malformed responses on the next line and never caches bad data', async () => {
+  const tsFrom = (options) => Number(String(options?.headers?.tokenparam ?? options?.headers?.tokenParam ?? '').split(',')[0])
+  const calls = []
+  const http = async (url, options = {}) => {
+    const parsed = new URL(url)
+    calls.push(parsed.hostname + parsed.pathname)
+    if (parsed.pathname.endsWith('.txt')) {
+      return { data: helpers.encryptServerList(['bad.test', 'good.test']), url }
+    }
+    const ts = tsFrom(options)
+    if (parsed.hostname === 'bad.test') {
+      return { data: helpers.encryptApiPayload({}, ts), url }
+    }
+    if (parsed.hostname === 'good.test') {
+      return { data: helpers.encryptApiPayload({ content: [{ id: 42, name: 'Good' }], total: '1' }, ts), url }
+    }
+    throw new Error('unexpected host ' + parsed.hostname)
+  }
+  const api = new JmApiClient({ http }, normalizeConfig({ requestInterval: 0, cacheMaxAge: 10 }))
+  const result = await api.search('x')
+  assert.equal(result.items[0].id, '42')
+  const searchCalls = calls.filter((item) => item.endsWith('/search'))
+  assert.deepEqual(searchCalls, ['bad.test/search', 'good.test/search'])
+  await api.search('x')
+  assert.equal(calls.filter((item) => item.endsWith('/search')).length, 2, 'validated result is cached')
+  api.dispose()
+
+  let malformedCalls = 0
+  const alwaysBad = async (url, options = {}) => {
+    const parsed = new URL(url)
+    if (parsed.pathname.endsWith('.txt')) {
+      return { data: helpers.encryptServerList(['broken.test']), url }
+    }
+    malformedCalls++
+    return { data: helpers.encryptApiPayload({}, tsFrom(options)), url }
+  }
+  const broken = new JmApiClient({ http: alwaysBad }, normalizeConfig({ requestInterval: 0, cacheMaxAge: 10 }))
+  await assert.rejects(() => broken.search('x'), /数据无效/)
+  const firstRound = malformedCalls
+  assert.equal(firstRound, 2, 'both attempts ran after malformed data')
+  assert.equal(broken.cache.size, 0, 'malformed data was not cached')
+  await assert.rejects(() => broken.search('x'), /数据无效/)
+  assert.ok(malformedCalls > firstRound, 'repeated request hits the network again instead of a bad cache')
+  await assert.rejects(() => broken.getAlbum('123'), /数据无效/)
+  await assert.rejects(() => broken.getChapter('456'), /数据无效/)
+  await assert.rejects(() => broken.getSetting(), /数据无效/)
+  broken.dispose()
+})
+
+test('TaskStore prunes expired failed records on write and caps history', () => {
+  const { FAILED_RECORD_TTL_MS } = require('../src/constants')
+  const store = new TaskStore()
+  for (let i = 0; i < 20; i++) store.setFailed('scope-a', String(i), [i + 1])
+  assert.equal(store.failed.size, 20)
+  for (const record of store.failed.values()) record.at = Date.now() - FAILED_RECORD_TTL_MS - 1000
+  store.setFailed('scope-a', 'new', [7])
+  assert.equal(store.failed.size, 1)
+  assert.deepEqual(store.takeFailed('scope-a', 'new').indexes, [7])
+  assert.equal(store.takeFailed('scope-a').albumId, 'new')
+  store.clearFailed('scope-a')
+
+  for (let i = 0; i < 5; i++) store.setFailed('scope-b', String(i), [1])
+  for (const record of store.failed.values()) record.at = Date.now() - FAILED_RECORD_TTL_MS - 1000
+  store.setFailed('scope-b', 'x', [])
+  assert.equal(store.failed.size, 0)
+
+  for (let i = 0; i < 520; i++) store.setFailed('scope-c', 'id' + i, [1])
+  assert.ok(store.failed.size <= 500)
+  assert.equal(store.takeFailed('scope-c', 'id0'), undefined, 'oldest record evicted')
+  assert.ok(store.takeFailed('scope-c', 'id519'))
+
+  assert.equal(store.tryStartRetry('scope-d', '9'), true)
+  assert.equal(store.tryStartRetry('scope-d', '9'), false)
+  store.clear()
+  assert.equal(store.isRetrying('scope-d', '9'), false)
+  assert.equal(store.tryStartRetry('scope-d', '9'), true)
+  assert.equal(store.failed.size, 0)
+})
+
+test('normalizeOrder and normalizeTime ignore prototype keys', () => {
+  for (const key of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'unknown']) {
+    assert.equal(normalizeOrder(key), null)
+    assert.equal(normalizeTime(key), null)
+  }
+  assert.equal(normalizeOrder('PICTURES'), 'mp')
+  assert.equal(normalizeTime('WEEK'), 'w')
+  assert.equal(normalizeOrder('', 'mv'), 'mv')
+  assert.equal(normalizeTime(null, 'a'), 'a')
+})
+
+test('sanitizeFilename protects Windows reserved device names with extensions', () => {
+  for (const name of ['CON', 'con', 'Con.txt', 'PRN.jpg', 'aux', 'NUL.tar.gz', 'COM1', 'com9.log', 'LPT1', 'lpt9.txt']) {
+    const safe = sanitizeFilename(name, 'fallback')
+    assert.match(safe, /^_/)
+    assert.equal(/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i.test(safe), false)
+  }
+  assert.equal(sanitizeFilename('COM0.txt', 'fallback'), 'COM0.txt')
+  assert.equal(sanitizeFilename('LPT10', 'fallback'), 'LPT10')
+  assert.equal(sanitizeFilename('normal name', 'fallback'), 'normal name')
+})

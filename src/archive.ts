@@ -4,9 +4,44 @@ function assertNotAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : abortError(signal)
 }
 
+function waitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortError(signal))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+function waitSettled(promise: Promise<unknown>, timeoutMs = 1000): Promise<void> {
+  return new Promise((resolve) => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(finish, timeoutMs)
+    promise.then(finish, finish)
+  })
+}
+
 async function createPdf(pages: any[], outPath: string, options: any = {}): Promise<{ pages: number; size: number }> {
   if (!pages.length) throw new Error('没有可写入 PDF 的页面')
+  assertNotAborted(options.signal)
   const { default: PDFDocument } = await import('pdfkit')
+  assertNotAborted(options.signal)
   const docOptions: any = { autoFirstPage: false }
   if (options.password) {
     docOptions.userPassword = options.password
@@ -14,11 +49,13 @@ async function createPdf(pages: any[], outPath: string, options: any = {}): Prom
   }
   const doc = new PDFDocument(docOptions)
   const output = fs.createWriteStream(outPath)
-  const finished = new Promise((resolve, reject) => {
+  const finished = new Promise<void>((resolve, reject) => {
     output.on('finish', resolve)
+    output.on('close', resolve)
     output.on('error', reject)
     doc.on('error', reject)
   })
+  // 保持已挂的 catch，避免后续销毁触发 unhandledRejection。
   finished.catch(() => undefined)
 
   try {
@@ -36,14 +73,20 @@ async function createPdf(pages: any[], outPath: string, options: any = {}): Prom
     }
     assertNotAborted(options.signal)
     doc.end()
-    await finished
+    await waitWithAbort(finished, options.signal)
     assertNotAborted(options.signal)
     return { pages: pages.length, size: await fileSize(outPath) }
   } catch (error) {
-    try { doc.end() } catch {}
-    output.destroy()
+    const aborted = Boolean(options.signal?.aborted)
+    if (aborted) {
+      try { doc.destroy?.() } catch {}
+    } else {
+      try { doc.end() } catch {}
+    }
+    try { output.destroy() } catch {}
+    await waitSettled(finished)
     await removePath(outPath)
-    if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : error
+    if (aborted) throw abortError(options.signal)
     throw new Error(`PDF 生成失败：${getErrorMessage(error)}`)
   }
 }
@@ -70,7 +113,9 @@ async function loadArchiver(): Promise<any> {
 
 async function createZip(pages: any[], outPath: string, options: any = {}): Promise<{ pages: number; size: number }> {
   if (!pages.length) throw new Error('没有可写入 ZIP 的页面')
+  assertNotAborted(options.signal)
   const archiver = await loadArchiver()
+  assertNotAborted(options.signal)
   const format = options.password ? 'zip-encrypted' : 'zip'
   const archiveOptions: any = { zlib: { level: 0 } }
   if (options.password) {
@@ -80,7 +125,7 @@ async function createZip(pages: any[], outPath: string, options: any = {}): Prom
 
   const zip = archiver(format, archiveOptions)
   const output = fs.createWriteStream(outPath)
-  const finished = new Promise((resolve, reject) => {
+  const finished = new Promise<void>((resolve, reject) => {
     output.on('close', resolve)
     output.on('error', reject)
     zip.on('error', reject)
@@ -98,16 +143,19 @@ async function createZip(pages: any[], outPath: string, options: any = {}): Prom
       options.onProgress?.(i + 1, pages.length)
     }
     assertNotAborted(options.signal)
-    await zip.finalize()
-    await finished
+    const finalizePromise = Promise.resolve(zip.finalize())
+    finalizePromise.catch(() => undefined)
+    await waitWithAbort(finalizePromise, options.signal)
+    await waitWithAbort(finished, options.signal)
     assertNotAborted(options.signal)
     return { pages: pages.length, size: await fileSize(outPath) }
   } catch (error) {
+    const aborted = Boolean(options.signal?.aborted)
     try { zip.abort?.() } catch {}
-    output.destroy()
-    await finished.catch(() => undefined)
+    try { output.destroy() } catch {}
+    await waitSettled(finished)
     await removePath(outPath)
-    if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : error
+    if (aborted) throw abortError(options.signal)
     throw new Error(`ZIP 生成失败：${getErrorMessage(error)}`)
   }
 }

@@ -47,13 +47,20 @@ class FakeApi {
     this.slow = false
     this.chapterImages = {}
     this.album = null
+    this.scrambleIds = {}
+    this.scrambleCalls = []
+    this.scrambleSignals = []
   }
 
   async getImageHosts() {
     return ['https://img.test']
   }
 
-  async getScrambleId() {
+  async getScrambleId(chapterId, albumId, options = {}) {
+    const id = String(chapterId)
+    this.scrambleCalls.push({ chapterId: id, albumId: albumId === undefined ? undefined : String(albumId) })
+    if (options.signal) this.scrambleSignals.push(options.signal)
+    if (Object.prototype.hasOwnProperty.call(this.scrambleIds, id)) return this.scrambleIds[id]
     return 220980
   }
 
@@ -931,5 +938,222 @@ test('empty message-id results do not interrupt image delivery or trigger warnin
     assert.equal(files.some((file) => String(file).endsWith('.jpg')), false)
   } finally {
     await fs.promises.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('plan resolves distinct scramble ids for every selected chapter with images', async () => {
+  const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'jm-multi-scramble-'))
+  try {
+    const api = new FakeApi(await webpPromise)
+    api.chapterImages = { c1: ['a.webp'], c2: ['b.webp'], c3: ['c.webp'], empty: [] }
+    api.scrambleIds = { c1: 111, c2: 222, c3: 333 }
+    const manager = await makeManager(tmp, api)
+    const album = {
+      id: '600',
+      name: 'Multi scramble',
+      series: [
+        { id: 'c1', name: 'One', sort: 1 },
+        { id: 'empty', name: 'Empty', sort: 2 },
+        { id: 'c2', name: 'Two', sort: 3 },
+        { id: 'c3', name: 'Three', sort: 4 },
+      ],
+    }
+    const controller = new AbortController()
+    const plan = await manager.plan(album, { signal: controller.signal })
+    assert.deepEqual(plan.chapters.map((chapter) => chapter.id), ['c1', 'c2', 'c3'])
+    assert.deepEqual(plan.scrambleIds, { c1: 111, c2: 222, c3: 333 })
+    assert.equal(plan.scrambleId, 111)
+    assert.notEqual(plan.scrambleIds.c1, plan.scrambleIds.c2)
+    assert.deepEqual(api.scrambleCalls.map((call) => call.chapterId).sort(), ['c1', 'c2', 'c3'])
+    assert.ok(api.scrambleCalls.every((call) => call.albumId === '600'))
+    assert.equal(api.scrambleSignals.length, 3)
+    assert.ok(api.scrambleSignals.every((signal) => signal === controller.signal))
+
+    api.scrambleCalls.length = 0
+    api.scrambleSignals.length = 0
+    const selected = await manager.plan(album, { chapterIndexes: [3] })
+    assert.deepEqual(selected.scrambleIds, { c2: 222 })
+    assert.equal(selected.scrambleId, 222)
+    assert.deepEqual(api.scrambleCalls.map((call) => call.chapterId), ['c2'])
+  } finally {
+    await fs.promises.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('createTaskDir rejects album ids with traversal or path separators', async () => {
+  const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'jm-taskdir-test-'))
+  try {
+    const api = new FakeApi(await webpPromise)
+    const manager = await makeManager(tmp, api)
+    const invalidIds = ['../escape', '..' + String.fromCharCode(92) + 'escape', '12/34', 'abc', '']
+    for (const id of invalidIds) {
+      await assert.rejects(() => manager.createTaskDir({ id, name: 'Evil' }), /无效的作品编号/)
+    }
+    const escaped = await fs.promises.readdir(tmp)
+    assert.equal(escaped.some((entry) => entry.includes('escape')), false)
+    const ok = await manager.createTaskDir(makeAlbum('123456'))
+    assert.ok(ok.startsWith(path.join(manager.root, '.jmcomic-123456-')))
+    await fs.promises.rm(ok, { recursive: true, force: true })
+  } finally {
+    await fs.promises.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('jm.retry is rejected while the original task is active without cancelling it', async () => {
+  const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'jm-retry-active-test-'))
+  try {
+    const config = normalizeConfig({ downloadPath: 'downloads', requestInterval: 0 })
+    const store = new TaskStore()
+    const sent = []
+    const session = {
+      platform: 'test', userId: 'u1', guildId: 'g1', channelId: 'c1', messageId: 'm1', elements: [], stripped: { content: '' },
+      async send(content) { sent.push(content); return ['msg'] },
+    }
+    const scope = sessionScope(session)
+    const active = store.start(scope, '950001', 'img', path.join(tmp, 'active-dir'))
+    store.setFailed(scope, '950001', [1])
+    let resolveCalls = 0
+    const service = {
+      config,
+      api: {},
+      tasks: store,
+      listings: new ListingStore(),
+      downloads: { resolveAlbum: async () => { resolveCalls++; throw new Error('unexpected resolve') } },
+    }
+    await handleRetryCommand(session, service)
+    assert.equal(resolveCalls, 0)
+    assert.equal(active.cancelled, false)
+    assert.equal(store.get(scope, '950001'), active)
+    assert.equal(store.isRetrying(scope, '950001'), false)
+    assert.ok(store.takeFailed(scope, '950001'), 'failed record is retained for a later retry')
+    assert.ok(sent.some((message) => String(message).includes('JM950001 正在下载中，请稍候。')))
+  } finally {
+    await fs.promises.rm(tmp, { recursive: true, force: true })
+  }
+})
+
+test('two concurrent jm.retry calls start only one retry', async () => {
+  const sent = []
+  const session = {
+    platform: 'test', userId: 'u1', guildId: 'g1', channelId: 'c1', messageId: 'm1', elements: [], stripped: { content: '' },
+    async send(content) { sent.push(content); return ['msg'] },
+  }
+  const scope = sessionScope(session)
+  const store = new TaskStore()
+  store.setFailed(scope, '950002', [1])
+  const gate = deferred()
+  let resolveCalls = 0
+  const service = {
+    config: normalizeConfig({}),
+    api: {},
+    tasks: store,
+    listings: new ListingStore(),
+    downloads: {
+      resolveAlbum: async () => {
+        resolveCalls++
+        return await gate.promise
+      },
+    },
+  }
+  const first = handleRetryCommand(session, service)
+  const second = handleRetryCommand(session, service)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(resolveCalls, 1)
+  assert.equal(store.isRetrying(scope, '950002'), true)
+  assert.ok(sent.some((message) => String(message).includes('JM950002 正在下载中，请稍候。')))
+  gate.reject(new Error('stop test'))
+  await Promise.all([first, second])
+  assert.equal(store.isRetrying(scope, '950002'), false)
+  assert.equal(resolveCalls, 1)
+  assert.ok(store.takeFailed(scope, '950002'), 'failed record is still available')
+})
+
+test('info menus honor --menu in text mode and --text in menu mode', async () => {
+  const jpeg = require('jpeg-js')
+  const cover = Buffer.from(jpeg.encode(helpers.makeImage(60, 80), 80).data)
+  const api = {
+    getAlbumUrl: (id) => 'https://18comic.vip/album/' + id + '/',
+    async fetchCover() { return cover },
+  }
+  const album = {
+    ...makeAlbum('920002'),
+    totalPhotos: 4,
+    views: 1,
+    likes: 1,
+    commentCount: 0,
+    works: [],
+    actors: [],
+    description: '',
+  }
+  const textConfig = normalizeConfig({ searchMode: 'text', menuMode: { columns: 4, maxRows: 2 }, promptTimeout: 10 })
+  const textService = {
+    config: textConfig,
+    api,
+    listings: new ListingStore(),
+    menu: new MenuService(api, textConfig),
+    downloads: { resolveAlbum: async () => album },
+  }
+  const menuConfig = normalizeConfig({ searchMode: 'menu', menuMode: { columns: 4, maxRows: 2 }, promptTimeout: 10 })
+  const menuService = {
+    config: menuConfig,
+    api,
+    listings: new ListingStore(),
+    menu: new MenuService(api, menuConfig),
+    downloads: { resolveAlbum: async () => album },
+  }
+  try {
+    const sent = []
+    const session = {
+      platform: 'test', userId: 'u1', guildId: 'g1', channelId: 'c1', messageId: 'm1', elements: [], stripped: { content: 'jm.search 920002 --menu' },
+      async send(content) { sent.push(content); return ['msg'] },
+      async prompt(callback) { return callback({ userId: 'u1', elements: ['n'] }) },
+      async execute() {},
+    }
+    await handleSearchCommand(session, textService, ['920002'], { menu: true })
+    assert.ok(sent.some((message) => message?.type === 'img'), 'jm.search 920002 --menu sends an image menu in text mode')
+    assert.equal(sent.some((message) => typeof message === 'string' && message.includes('Integration Test Album')), false)
+
+    const infoSent = []
+    const infoSession = { ...session, async send(content) { infoSent.push(content); return ['msg'] } }
+    await handleInfoCommand(infoSession, textService, '920002', { menu: true })
+    assert.ok(infoSent.some((message) => message?.type === 'img'))
+
+    await handleInfoCommand(infoSession, menuService, '920002', { text: true })
+    const last = infoSent[infoSent.length - 1]
+    assert.notEqual(last?.type, 'img')
+    assert.ok(String(last).includes('920002'), '--text forces the text detail view')
+    assert.equal(infoSent.slice(1).some((message) => message?.type === 'img'), false)
+
+    const { registerCommands } = require('../src/commands')
+    const subs = {}
+    const makeNode = (name) => {
+      const node = {
+        name,
+        options: [],
+        aliases: [],
+        usage() { return node },
+        alias(value) { node.aliases.push(value); return node },
+        option(value) { node.options.push(value); return node },
+        action(fn) { node.action = fn; return node },
+      }
+      return node
+    }
+    const root = makeNode('jm')
+    root.subcommand = (signature) => {
+      const key = signature.split(' ')[0]
+      const node = makeNode(key)
+      subs[key] = node
+      return node
+    }
+    registerCommands({ command() { return root } }, textService, () => true)
+    assert.ok(subs['.info'].options.includes('menu'))
+    assert.ok(subs['.info'].options.includes('text'))
+    const commandSent = []
+    const commandSession = { ...session, async send(content) { commandSent.push(content); return ['msg'] } }
+    await subs['.info'].action({ session: commandSession, options: { menu: true } }, '920002')
+    assert.ok(commandSent.some((message) => message?.type === 'img'), '.info --menu forwards its options')
+  } finally {
+    textService.menu.dispose()
+    menuService.menu.dispose()
   }
 })

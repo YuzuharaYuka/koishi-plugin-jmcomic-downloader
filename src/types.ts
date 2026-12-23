@@ -126,6 +126,8 @@ export interface DownloadPlan {
   pages: PageEntry[]
   total: number
   scrambleId: number
+  /** 每个有图片的选中章节各自的 scramble_id，按章节 ID 索引 */
+  scrambleIds: Record<string, number>
 }
 
 export interface DownloadOptions {

@@ -49,11 +49,13 @@ function registerCommands(ctx, service, ensureInitialized) {
 
   jm.subcommand('.info <input:string>', '查看详情')
     .alias('jm详情')
-    .action(async ({ session }, input) => {
+    .option('menu', '--menu 强制图片菜单')
+    .option('text', '--text 强制文字列表')
+    .action(async ({ session, options }, input) => {
       if (!session) return
       if (!ensureInitialized(session)) return
       if (!input) return handlers.sendText(session, '请提供编号或链接。')
-      return safe(session, '详情', () => handlers.handleInfoCommand(session, service, input))
+      return safe(session, '详情', () => handlers.handleInfoCommand(session, service, input, options || {}))
     })
 
   jm.subcommand('.popular', '今日热门')

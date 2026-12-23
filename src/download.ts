@@ -114,8 +114,15 @@ class DownloadManager {
 
   async createTaskDir(album: Album): Promise<string> {
     await ensureDir(this.root)
+    if (!/^\d+$/.test(String(album.id ?? ''))) {
+      throw new Error(`无效的作品编号：${album.id}`)
+    }
     const slug = truncate(sanitizeFilename(album.name || 'gallery', 'gallery'), 32)
     const prefix = path.join(this.root, `.jmcomic-${album.id}-${slug}-`)
+    // 防止通过 ../ 等伪造作品编号把任务目录逃逸出下载根目录。
+    if (path.dirname(path.resolve(prefix)) !== path.resolve(this.root)) {
+      throw new Error(`无效的作品编号：${album.id}`)
+    }
     return fs.promises.mkdtemp(prefix)
   }
 
@@ -193,13 +200,21 @@ class DownloadManager {
       }
     }
     if (!pages.length) throw new Error(MESSAGES.noPages)
-    const scrambleId = await this.api.getScrambleId(chapters[0].id, album.id, { signal })
+    // 不同章节可能使用不同的 scramble_id，需要逐章获取并保留映射。
+    const resolvedScrambles = await mapLimit(chapters, 3, async (chapter) => ({
+      chapterId: chapter.id,
+      scrambleId: await this.api.getScrambleId(chapter.id, album.id, { signal }),
+    }))
+    const scrambleIds: Record<string, number> = {}
+    for (const item of resolvedScrambles) scrambleIds[item.chapterId] = item.scrambleId
+    const scrambleId = scrambleIds[chapters[0].id]
     return {
       album,
       chapters,
       pages,
       total: pages.length,
       scrambleId,
+      scrambleIds,
     }
   }
 
@@ -215,13 +230,16 @@ class DownloadManager {
           timeoutMs: this.config.downloadTimeout * 1000,
         })
         task.throwIfCancelled()
-        const processed = await this.processingGate.run(() => processImage(raw.buffer, {
-          scrambleNum,
-          outputType: task.outputType,
-          quality: this.config.imageCompression.quality,
-          maxEdge: this.config.imageCompression.maxEdge,
-          antiGzip: Boolean(task.outputType === 'img' && this.config.antiGzip?.enabled),
-        }))
+        const processed = await this.processingGate.run(async () => {
+          task.throwIfCancelled()
+          return processImage(raw.buffer, {
+            scrambleNum,
+            outputType: task.outputType,
+            quality: this.config.imageCompression.quality,
+            maxEdge: this.config.imageCompression.maxEdge,
+            antiGzip: Boolean(task.outputType === 'img' && this.config.antiGzip?.enabled),
+          })
+        }, task.signal)
         task.throwIfCancelled()
         return processed
       } catch (error) {
@@ -280,7 +298,7 @@ class DownloadManager {
           const page = queue[queueIndex++]
           if (!page) return
           try {
-            const scrambleNum = getScrambleNum(plan.scrambleId, page.chapterId, page.filename)
+            const scrambleNum = getScrambleNum(plan.scrambleIds?.[page.chapterId] ?? plan.scrambleId, page.chapterId, page.filename)
             let processed: any = await this.loadPage(page, scrambleNum, hosts, task)
             task.throwIfCancelled()
             const filename = `${String(page.index).padStart(4, '0')}.${processed.extension}`

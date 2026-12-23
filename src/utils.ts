@@ -52,7 +52,12 @@ function sanitizeFilename(name, fallback = 'gallery') {
     .replace(/^\.+/, '')
     .replace(/\.+$/, '')
     .trim()
-  const result = cleaned || fallback
+  let result = cleaned || fallback
+  // Windows 保留设备名（忽略大小写与扩展名）不能直接作为文件名
+  const baseName = result.split('.')[0].trim()
+  if (/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(baseName)) {
+    result = `_${result}`
+  }
   return result.length > 120 ? result.slice(0, 120) : result
 }
 
@@ -215,10 +220,17 @@ async function mapLimit<T>(items: T[], limit: number, fn: (item: T, index: numbe
   return results
 }
 
+interface SemaphoreWaiter {
+  resolve: () => void
+  reject: (error: any) => void
+  signal?: AbortSignal
+  onAbort?: () => void
+}
+
 class Semaphore {
   max: number
   active: number
-  waiters: Array<() => void>
+  waiters: SemaphoreWaiter[]
 
   constructor(max: number) {
     this.max = Math.max(1, max)
@@ -226,25 +238,39 @@ class Semaphore {
     this.waiters = []
   }
 
-  async acquire(): Promise<void> {
+  async acquire(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw abortError(signal)
     if (this.active < this.max) {
       this.active++
       return
     }
-    await new Promise<void>((resolve) => this.waiters.push(resolve))
+    await new Promise<void>((resolve, reject) => {
+      const waiter: SemaphoreWaiter = { resolve, reject, signal }
+      if (signal) {
+        const onAbort = () => {
+          const index = this.waiters.indexOf(waiter)
+          if (index >= 0) this.waiters.splice(index, 1)
+          reject(abortError(signal))
+        }
+        waiter.onAbort = onAbort
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+      this.waiters.push(waiter)
+    })
   }
 
   release(): void {
     const next = this.waiters.shift()
     if (next) {
-      next()
+      if (next.signal && next.onAbort) next.signal.removeEventListener('abort', next.onAbort)
+      next.resolve()
       return
     }
     this.active = Math.max(0, this.active - 1)
   }
 
-  async run<T>(fn: () => Promise<T> | T): Promise<T> {
-    await this.acquire()
+  async run<T>(fn: () => Promise<T> | T, signal?: AbortSignal): Promise<T> {
+    await this.acquire(signal)
     try {
       return await fn()
     } finally {
@@ -256,13 +282,13 @@ class Semaphore {
 function normalizeOrder(input, fallback = 'mv') {
   if (!input) return fallback
   const key = String(input).trim().toLowerCase()
-  return ORDER_ALIASES[key] || null
+  return Object.prototype.hasOwnProperty.call(ORDER_ALIASES, key) ? ORDER_ALIASES[key] : null
 }
 
 function normalizeTime(input, fallback = 'a') {
   if (!input) return fallback
   const key = String(input).trim().toLowerCase()
-  return TIME_ALIASES[key] || null
+  return Object.prototype.hasOwnProperty.call(TIME_ALIASES, key) ? TIME_ALIASES[key] : null
 }
 
 function apiOrder(order, time) {

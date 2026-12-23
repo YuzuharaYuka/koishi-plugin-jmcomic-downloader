@@ -2,6 +2,7 @@ import { FAILED_RECORD_TTL_MS } from './constants'
 import { sortedUnique } from './utils'
 import type { Album, DownloadOptions, DownloadPlan, FailedRecord, ListingEntry, OutputFormat, SearchItem } from './types'
 const CANCELLED = '已取消'
+const MAX_FAILED_RECORDS = 500
 
 class TaskCancelledError extends Error {
   constructor() {
@@ -61,11 +62,13 @@ class TaskStore {
   tasks: Map<string, DownloadTask>
   failed: Map<string, FailedRecord>
   cooldowns: Map<string, number>
+  retrying: Set<string>
 
   constructor() {
     this.tasks = new Map()
     this.failed = new Map()
     this.cooldowns = new Map()
+    this.retrying = new Set()
   }
 
   start(scope: string, albumId: string, outputType: OutputFormat, dir: string): DownloadTask {
@@ -95,6 +98,23 @@ class TaskStore {
     if (this.tasks.get(key) === task) this.tasks.delete(key)
   }
 
+  /** 防止同一作品同时发起多个 jm.retry，或覆盖仍在进行的原任务。 */
+  tryStartRetry(scope: string, albumId: string): boolean {
+    const key = taskKey(scope, albumId)
+    if (this.retrying.has(key)) return false
+    if (this.tasks.get(key)) return false
+    this.retrying.add(key)
+    return true
+  }
+
+  finishRetry(scope: string, albumId: string): void {
+    this.retrying.delete(taskKey(scope, albumId))
+  }
+
+  isRetrying(scope: string, albumId: string): boolean {
+    return this.retrying.has(taskKey(scope, albumId))
+  }
+
   startCooldown(scope: string, albumId: string, ttlMs: number): void {
     const key = taskKey(scope, albumId)
     if (ttlMs > 0) {
@@ -122,12 +142,22 @@ class TaskStore {
     }
   }
 
+  pruneFailed(): void {
+    const now = Date.now()
+    for (const [key, record] of this.failed) {
+      if (now - record.at > FAILED_RECORD_TTL_MS) this.failed.delete(key)
+    }
+  }
+
   setFailed(scope: string, albumId: string, indexes: number[], meta: { chapterIndexes?: number[] | null } = {}): void {
+    this.pruneFailed()
     const key = taskKey(scope, albumId)
     if (!indexes || !indexes.length) {
       this.failed.delete(key)
       return
     }
+    // 重新插入以保持 Map 顺序反映最近写入，便于容量淘汰最旧记录。
+    this.failed.delete(key)
     this.failed.set(key, {
       albumId: String(albumId),
       indexes: sortedUnique(indexes),
@@ -136,6 +166,11 @@ class TaskStore {
         : null,
       at: Date.now(),
     })
+    while (this.failed.size > MAX_FAILED_RECORDS) {
+      const oldest = this.failed.keys().next().value
+      if (oldest === undefined) break
+      this.failed.delete(oldest)
+    }
   }
 
   /** Read without consuming. Without albumId, returns the newest record in this scope. */
@@ -180,6 +215,7 @@ class TaskStore {
     this.tasks.clear()
     this.failed.clear()
     this.cooldowns.clear()
+    this.retrying.clear()
   }
 }
 

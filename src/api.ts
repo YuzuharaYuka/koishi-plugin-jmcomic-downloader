@@ -32,6 +32,7 @@ import {
 } from './utils'
 import { logger } from './logger'
 import type { Album, Chapter, Config, SearchResult } from './types'
+const MAX_SCRAMBLE_CACHE = 500
 class JmNotFoundError extends Error {
   constructor(message: string = '作品不存在或已被删除') {
     super(message)
@@ -114,14 +115,50 @@ function asTextList(value) {
   return [singleLine(value)].filter(Boolean)
 }
 
+function safeSegmentId(value) {
+  const id = String(value ?? '').trim()
+  if (!id || id === '.' || id === '..' || /[\\/]/.test(id)) return ''
+  return id
+}
+
+function isValidAlbumId(value) {
+  return /^\d+$/.test(String(value ?? '').trim())
+}
+
+function isRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isValidListData(data) {
+  if (Array.isArray(data)) return true
+  if (!isRecord(data)) return false
+  if (Array.isArray(data.content) || Array.isArray(data.list)) return true
+  return data.redirect_aid !== undefined && data.redirect_aid !== null && String(data.redirect_aid).trim() !== ''
+}
+
+function isValidAlbumData(data) {
+  return isRecord(data) && isValidAlbumId(data.id) && data.name !== null && data.name !== undefined
+}
+
+function isValidChapterData(data) {
+  return isRecord(data) && safeSegmentId(data.id) !== '' && Array.isArray(data.images)
+}
+
+function isValidSettingData(data) {
+  return isRecord(data) && Object.keys(data).length > 0
+}
+
 function normalizeSeries(series) {
   if (!Array.isArray(series)) return []
   return series
-    .map((item, index) => ({
-      id: String(item?.id ?? item?.photo_id ?? ''),
-      name: singleLine(item?.name ?? ''),
-      sort: Number(item?.sort ?? item?.index ?? index + 1) || index + 1,
-    }))
+    .map((item, index) => {
+      const id = safeSegmentId(item?.id ?? item?.photo_id ?? '')
+      return {
+        id,
+        name: singleLine(item?.name ?? ''),
+        sort: Number(item?.sort ?? item?.index ?? index + 1) || index + 1,
+      }
+    })
     .filter((item) => item.id)
 }
 
@@ -142,32 +179,34 @@ function normalizeSearchItem(raw) {
 }
 
 function normalizeAlbum(raw) {
+  const id = isValidAlbumId(raw?.id) ? String(raw.id).trim() : ''
+  const seriesId = safeSegmentId(raw?.series_id ?? '')
   return {
-    id: String(raw.id),
-    name: singleLine(raw.name || `JM${raw.id}`),
-    authors: asTextList(raw.author ?? raw.authors),
-    tags: asTextList(raw.tags),
-    works: asTextList(raw.works),
-    actors: asTextList(raw.actors),
-    description: String(raw.description ?? '').trim(),
-    totalPhotos: Number(raw.total_photos) || 0,
-    views: Number(raw.total_views) || 0,
-    likes: Number(raw.likes) || 0,
-    commentCount: Number(raw.comment_total) || 0,
-    series: normalizeSeries(raw.series),
-    seriesId: String(raw.series_id ?? ''),
-    addedAt: raw.addtime ?? '',
+    id,
+    name: singleLine(raw?.name || `JM${id}`),
+    authors: asTextList(raw?.author ?? raw?.authors),
+    tags: asTextList(raw?.tags),
+    works: asTextList(raw?.works),
+    actors: asTextList(raw?.actors),
+    description: String(raw?.description ?? '').trim(),
+    totalPhotos: Number(raw?.total_photos) || 0,
+    views: Number(raw?.total_views) || 0,
+    likes: Number(raw?.likes) || 0,
+    commentCount: Number(raw?.comment_total) || 0,
+    series: normalizeSeries(raw?.series),
+    seriesId,
+    addedAt: raw?.addtime ?? '',
   }
 }
 
 function normalizeChapter(raw) {
   return {
-    id: String(raw.id),
-    name: singleLine(raw.name ?? ''),
-    images: Array.isArray(raw.images) ? raw.images.map((item) => String(item || '')).filter(Boolean) : [],
-    series: normalizeSeries(raw.series),
-    seriesId: String(raw.series_id ?? ''),
-    tags: String(raw.tags ?? ''),
+    id: safeSegmentId(raw?.id ?? ''),
+    name: singleLine(raw?.name ?? ''),
+    images: Array.isArray(raw?.images) ? raw.images.map((item) => String(item || '')).filter(Boolean) : [],
+    series: normalizeSeries(raw?.series),
+    seriesId: safeSegmentId(raw?.series_id ?? ''),
+    tags: String(raw?.tags ?? ''),
   }
 }
 
@@ -212,6 +251,12 @@ class IntervalLimiter {
   }
 }
 
+const IMAGE_PREALLOCATE_LIMIT = 4 * 1024 * 1024
+
+function shouldPreallocateImage(contentLength: number, maxBytes = MAX_IMAGE_BYTES): boolean {
+  return contentLength > 0 && contentLength <= maxBytes && contentLength <= IMAGE_PREALLOCATE_LIMIT
+}
+
 async function readLimitedImage(raw, maxBytes = MAX_IMAGE_BYTES) {
   const contentType = raw.headers?.get?.('content-type') ?? ''
   if (contentType && !/^(image\/|application\/octet-stream)/i.test(contentType)) {
@@ -225,7 +270,8 @@ async function readLimitedImage(raw, maxBytes = MAX_IMAGE_BYTES) {
   }
   if (!raw.body) return { buffer: Buffer.alloc(0), contentType }
   const reader = raw.body.getReader()
-  let preallocated = contentLength > 0 ? Buffer.allocUnsafe(contentLength) : null
+  // 不可信的大 Content-Length 不预分配，实际读取时按块收集并在超限时中止。
+  let preallocated = shouldPreallocateImage(contentLength, maxBytes) ? Buffer.allocUnsafe(contentLength) : null
   const chunks: Uint8Array[] = []
   let total = 0
   try {
@@ -427,8 +473,12 @@ class JmApiClient {
   async requestApi(path: string, options: any = {}): Promise<{ data: any; server: string | null }> {
     if (!options.noCache) {
       const cached = this.cacheGet(path)
-      if (cached !== undefined) return { data: cached, server: null }
+      if (cached !== undefined) {
+        if (!options.validate || options.validate(cached)) return { data: cached, server: null }
+        this.cache.delete(path)
+      }
     }
+    let lastError
     for (let attempt = 0; attempt < 2; attempt++) {
       const { text, ts, server } = await this.requestText(path, options)
       let data
@@ -437,14 +487,23 @@ class JmApiClient {
       } catch (error) {
         this.markFailure(server)
         logger.debug(`API 响应解析失败（${server}）：${getErrorMessage(error)}`)
+        lastError = error
         if (attempt === 0) continue
         throw error
       }
-      if (options.validate && !options.validate(data)) throw new Error('JM API 返回的数据无效')
+      // 校验必须在写入缓存之前完成；畸形响应标记线路失败并换线重试。
+      if (options.validate && !options.validate(data)) {
+        const error = new Error(`JM API 返回的数据无效：${path.split('?')[0]}`)
+        this.markFailure(server)
+        logger.debug(`API 响应校验失败（${server}）：${getErrorMessage(error)}`)
+        lastError = error
+        if (attempt === 0) continue
+        throw error
+      }
       if (!options.noCache) this.cacheSet(path, data)
       return { data, server }
     }
-    throw new Error('JM API 返回的数据无法解析')
+    throw new Error(`JM API 返回的数据无法解析：${getErrorMessage(lastError)}`)
   }
 
   async search(keyword: string, options: any = {}): Promise<SearchResult> {
@@ -459,7 +518,7 @@ class JmApiClient {
       c: '0',
       main_tag: '0',
     })
-    const { data } = await this.requestApi(`/search?${params}`, { signal: options.signal })
+    const { data } = await this.requestApi(`/search?${params}`, { signal: options.signal, validate: isValidListData })
     return normalizeList(data)
   }
 
@@ -473,28 +532,36 @@ class JmApiClient {
       c: '0',
       o: apiOrder(order, time),
     })
-    const { data } = await this.requestApi(`/categories/filter?${params}`, { signal: options.signal })
+    const { data } = await this.requestApi(`/categories/filter?${params}`, { signal: options.signal, validate: isValidListData })
     return normalizeList(data)
   }
 
   async latest(page = 1, options: any = {}): Promise<SearchResult> {
-    const { data } = await this.requestApi(`/latest?page=${Math.max(1, Number(page) || 1)}`, { signal: options.signal })
+    const { data } = await this.requestApi(`/latest?page=${Math.max(1, Number(page) || 1)}`, { signal: options.signal, validate: isValidListData })
     return normalizeList(data)
   }
 
   async getAlbum(albumId: string | number, options: any = {}): Promise<Album> {
-    const id = String(albumId)
-    const { data } = await this.requestApi(`/album?id=${encodeURIComponent(id)}`, { signal: options.signal })
-    if (!data || Array.isArray(data) || data.id === undefined || data.name === null || data.name === undefined) {
+    const id = String(albumId ?? '').trim()
+    if (!isValidAlbumId(id)) throw new JmNotFoundError(`作品编号无效：${id || '(空)'}`)
+    const { data } = await this.requestApi(`/album?id=${encodeURIComponent(id)}`, {
+      signal: options.signal,
+      validate: isValidAlbumData,
+    })
+    if (!isValidAlbumData(data)) {
       throw new JmNotFoundError(`作品 ${id} 不存在或已被删除`)
     }
     return normalizeAlbum(data)
   }
 
   async getChapter(chapterId: string | number, options: any = {}): Promise<Chapter> {
-    const id = String(chapterId)
-    const { data } = await this.requestApi(`/chapter?id=${encodeURIComponent(id)}`, { signal: options.signal })
-    if (!data || Array.isArray(data) || data.id === undefined) {
+    const id = safeSegmentId(chapterId)
+    if (!id) throw new JmNotFoundError(`章节编号无效：${String(chapterId ?? '')}`)
+    const { data } = await this.requestApi(`/chapter?id=${encodeURIComponent(id)}`, {
+      signal: options.signal,
+      validate: isValidChapterData,
+    })
+    if (!isValidChapterData(data)) {
       throw new JmNotFoundError(`章节 ${id} 不存在`)
     }
     const chapter = normalizeChapter(data)
@@ -508,8 +575,8 @@ class JmApiClient {
     if (this.setting) return this.setting
     if (!this.settingPromise) {
       this.settingPromise = (async () => {
-        const { data } = await this.requestApi('/setting', { signal: options.signal })
-        if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('JMComic 配置数据无效')
+        const { data } = await this.requestApi('/setting', { signal: options.signal, validate: isValidSettingData })
+        if (!isValidSettingData(data)) throw new Error('JMComic 配置数据无效')
         this.setting = data
         const host = normalizeHost(data.main_web_host)
         if (host) this.mainWebHost = host
@@ -534,14 +601,10 @@ class JmApiClient {
   }
 
   async getScrambleId(chapterId: string | number, albumId?: string | number, options: any = {}): Promise<number> {
+    // 只按章节缓存：同一作品的不同章节可能拥有不同的 scramble_id。
+    void albumId
     const key = `ch:${chapterId}`
-    const albumKey = albumId ? `alb:${albumId}` : null
     if (this.scrambleCache.has(key)) return this.scrambleCache.get(key)
-    if (albumKey && this.scrambleCache.has(albumKey)) {
-      const value = this.scrambleCache.get(albumKey)
-      this.scrambleCache.set(key, value)
-      return value
-    }
     const ts = Math.floor(Date.now() / 1000)
     const params = new URLSearchParams({
       id: String(chapterId),
@@ -561,8 +624,13 @@ class JmApiClient {
       return SCRAMBLE_DEFAULT
     }
     const value = Number.parseInt(match[1], 10)
+    this.scrambleCache.delete(key)
     this.scrambleCache.set(key, value)
-    if (albumKey) this.scrambleCache.set(albumKey, value)
+    while (this.scrambleCache.size > MAX_SCRAMBLE_CACHE) {
+      const oldest = this.scrambleCache.keys().next().value
+      if (oldest === undefined) break
+      this.scrambleCache.delete(oldest)
+    }
     return value
   }
 
@@ -656,4 +724,6 @@ export {
   normalizeChapter,
   normalizeList,
   readLimitedImage,
+  shouldPreallocateImage,
+  IMAGE_PREALLOCATE_LIMIT,
 }

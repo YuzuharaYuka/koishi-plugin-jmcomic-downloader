@@ -396,7 +396,7 @@ async function handleInfoCommand(session: any, plugin: any, input: any, options:
   try {
     const album = await plugin.downloads.resolveAlbum(parsed)
     plugin.listings.save(sessionScope(session), [albumListingItem(album)], 1)
-    await sendAlbumDetail(session, plugin, album, { text: options.text })
+    await sendAlbumDetail(session, plugin, album, { text: options.text, menu: options.menu })
   } catch (error) {
     logger.warn(`获取详情 JM${parsed.id} 失败：${getErrorMessage(error)}`)
     await sendText(session, `${MESSAGES.galleryInfoFailed(parsed.id)}：${getErrorMessage(error)}`)
@@ -514,8 +514,8 @@ async function handleDownloadCommand(session: any, plugin: any, input: any, rawO
   }
   const scope = sessionScope(session)
   const getBlockedMessage = (albumId: string): string => {
-    if (retryRecord) return ''
     if (plugin.tasks.get(scope, albumId)) return MESSAGES.downloadInProgress(albumId)
+    if (retryRecord) return ''
     const remaining = plugin.tasks.getCooldown(scope, albumId)
     if (remaining > 0) return MESSAGES.downloadCooldown(albumId, Math.ceil(remaining / 1000))
     return ''
@@ -650,9 +650,17 @@ async function handleCancelCommand(session, plugin) {
 }
 
 async function handleRetryCommand(session, plugin) {
-  const record = plugin.tasks.takeFailed(sessionScope(session))
+  const scope = sessionScope(session)
+  const record = plugin.tasks.takeFailed(scope)
   if (!record) return sendText(session, MESSAGES.noFailedTask)
-  return handleDownloadCommand(session, plugin, record.albumId, { image: true, noPassword: true }, record)
+  if (!plugin.tasks.tryStartRetry(scope, record.albumId)) {
+    return sendText(session, MESSAGES.downloadInProgress(record.albumId))
+  }
+  try {
+    return await handleDownloadCommand(session, plugin, record.albumId, { image: true, noPassword: true }, record)
+  } finally {
+    plugin.tasks.finishRetry(scope, record.albumId)
+  }
 }
 
 async function handleRandomCommand(session, plugin) {
